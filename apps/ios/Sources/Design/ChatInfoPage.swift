@@ -18,6 +18,7 @@ struct ChatInfoPage: View {
     @State private var scrolled = false
     @State private var avatarScroll = ChatInfoAvatarScroll()
     @State private var visibleHeight: CGFloat = 0
+    @State private var sessionTitleBottom: CGFloat = 66
     @State private var renaming = false
     @State private var newName = ""
     @State private var confirmsReset = false
@@ -25,6 +26,8 @@ struct ChatInfoPage: View {
     @State private var showsChanges = false
     @State private var transcriptShareItem: TranscriptShareItem?
     @State private var transcriptExportTask: Task<Void, Never>?
+
+    private static let contentSpace = "chat-info-content"
 
     private struct TranscriptShareItem: Identifiable {
         let id = UUID()
@@ -52,6 +55,14 @@ struct ChatInfoPage: View {
     private var title: String {
         guard !self.visit.isProfile, let session else { return self.visit.agentName }
         return SessionPresentation.title(session, includesRoutingFallback: false) ?? self.visit.agentName
+    }
+
+    private var titleHandoff: CGFloat {
+        self.visit.isProfile ? ChatInfoAvatarMotion.titleHandoff : self.sessionTitleBottom + 6
+    }
+
+    private var collapseRoom: ChatInfoCollapseRoom {
+        ChatInfoCollapseRoom(visibleHeight: self.visibleHeight, handoff: self.titleHandoff)
     }
 
     var body: some View {
@@ -90,18 +101,15 @@ struct ChatInfoPage: View {
     }
 
     private var page: some View {
-        ScrollView(.vertical) { self.sections.modifier(ChatInfoCollapseRoom(visibleHeight: self.visibleHeight)) }
+        ScrollView(.vertical) { self.sections.modifier(self.collapseRoom) }
             // Both headers carry the title in the page; the bar shows it once the header scrolls away.
                 .onScrollGeometryChange(for: Bool.self) {
-                    $0.contentOffset.y + $0.contentInsets.top >
-                        (self.visit.isProfile ? ChatInfoAvatarMotion.titleHandoff : 72)
+                    $0.contentOffset.y + $0.contentInsets.top > self.titleHandoff
                 } action: { _, collapsed in self.scrolled = collapsed }
                 .onScrollGeometryChange(for: CGFloat.self) {
-                    self.visit.isProfile
-                        ? min($0.contentOffset.y + $0.contentInsets.top, ChatInfoAvatarMotion.size)
-                        : 0
+                    min($0.contentOffset.y + $0.contentInsets.top, max(self.titleHandoff, ChatInfoAvatarMotion.size))
                 } action: { _, offset in self.avatarScroll.offset = offset }
-                .onGeometryChange(for: CGFloat.self) { self.visit.isProfile ? $0.size.height : 0 } action: {
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
                     self.visibleHeight = $0
                 }
                 .scrollEdgeEffectStyle(.soft, for: .top)
@@ -239,20 +247,24 @@ struct ChatInfoPage: View {
         }
         .padding(.horizontal, 16).padding(.bottom, 24)
         .padding(.top, self.visit.isProfile ? -ChatInfoAvatarMotion.size / 2 : 6)
+        .coordinateSpace(.named(Self.contentSpace))
     }
 
     @ViewBuilder private var header: some View {
         if self.visit.isProfile {
             VStack(spacing: 14) {
                 Color.clear.frame(height: ChatInfoAvatarMotion.size).accessibilityHidden(true)
-                ChatInfoAgentTitle(name: self.title, scroll: self.avatarScroll)
+                ChatInfoPageTitle(title: self.title, scroll: self.avatarScroll, handoff: self.titleHandoff)
+                    .accessibilityIdentifier("chat-info-agent-title")
             }.frame(maxWidth: .infinity)
         } else {
             VStack(spacing: 6) {
                 ChatInfoAgentRow(visit: self.visit).padding(.bottom, 4)
-                Text(verbatim: self.title).font(OpenClawType.title2)
-                    .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
-                    .accessibilityAddTraits(.isHeader).accessibilityIdentifier("chat-info-session-title")
+                ChatInfoPageTitle(title: self.title, scroll: self.avatarScroll, handoff: self.titleHandoff)
+                    .accessibilityIdentifier("chat-info-session-title")
+                    .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.contentSpace)).maxY } action: {
+                        self.sessionTitleBottom = $0
+                    }
                 if let created = self.visit.session?.createdAt {
                     let date = Date(timeIntervalSince1970: created / 1000)
                         .formatted(.dateTime.month(.abbreviated).day())
