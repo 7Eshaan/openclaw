@@ -737,9 +737,9 @@ export class GatewayBrowserClient {
     }
   }
 
-  #checkSleepGap(now: WatchTime, freshChat = false) {
+  #checkSleepGap(now: WatchTime, freshChat = false, at = this.#silentSendAt?.chatSent) {
     const gap = elapsedMs(this.#silenceCheckedAt, now);
-    const chat = gap > 3 * INBOUND_SILENCE_CHECK_INTERVAL_MS && this.#silentSendAt?.chatSent;
+    const chat = gap > 3 * INBOUND_SILENCE_CHECK_INTERVAL_MS && at;
     const slept = gap >= SLEEP_LOSES_REQUESTS_MS || (chat && elapsedMs(chat, now) >= CHAT_WAIT_MS);
     const reset = slept || (freshChat && this.#inboundSilenceProbe?.recovery);
     if (reset || chat) {
@@ -767,7 +767,7 @@ export class GatewayBrowserClient {
     }
     const epoch = this.#silentSendAt?.chatSent ?? this.#lastInboundActivityAt.pipeline?.chat;
     const dial = this.#inboundSilenceProbe ? WAKE_DIAL_TIMEOUT_MS : UNANSWERED_REQUEST_SILENCE_MS;
-    const slept = wake && this.#checkSleepGap(now);
+    const slept = wake && this.#checkSleepGap(now, false, epoch);
     if (this.#firstReplyTimer === undefined && this.#awaitingReply.size > 0) {
       this.forceReconnect("gateway first reply timeout");
       return;
