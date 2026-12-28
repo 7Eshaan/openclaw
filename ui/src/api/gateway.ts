@@ -84,11 +84,9 @@ const STARTUP_RETRY_CLOSE_CODE = 4013;
 const BROWSER_WEBSOCKET_CLOSE_CODE = 1006;
 const INBOUND_SILENCE_CHECK_INTERVAL_MS = 1_000;
 const UNANSWERED_REQUEST_SILENCE_MS = 5_000;
-const IDLE_CHAT_SILENCE_MS = 18_000;
 const INBOUND_SILENCE_PROBE_TIMEOUT_MS = 10_000;
 const SLOW_CHAT_RTT_MS = 2_000;
-const CHAT_PROBE_WINDOW_MS = 28_000;
-const CHAT_WAIT_MS = UNANSWERED_REQUEST_SILENCE_MS + CHAT_PROBE_WINDOW_MS;
+const CHAT_WAIT_MS = 33_000;
 const WAKE_REPLY_GRACE_MS = 500;
 const WAKE_DIAL_TIMEOUT_MS = 1_500;
 const SLEEP_LOSES_REQUESTS_MS = 15_000;
@@ -176,6 +174,7 @@ function elapsedMs(start: WatchTime, now = watchTime()) {
 type Deadline = (receiving?: boolean) => void;
 type ReplyWatch = WatchTime & { chat?: WatchTime; kind?: "send" | "history"; window?: Deadline };
 type SilenceProbe = {
+  idle: boolean;
   recovery?: number | "reading";
   started: WatchTime;
   confirmAfterMs: number | null;
@@ -198,7 +197,7 @@ export class GatewayBrowserClient {
   #replyParts?: SessionReplyParts;
   #lastInboundActivityAt: WatchTime & { pipeline?: ReplyWatch; defer?: boolean } = watchTime();
   #silenceCheckedAt = watchTime();
-  #silentSendAt: (WatchTime & { chatSent?: WatchTime }) | null = null;
+  #silentSendAt: (WatchTime & { chatSent?: WatchTime; foreground?: true }) | null = null;
   extendedChatWait = false;
   readonly #unrepeatable = new Set<Promise<unknown>>();
   readonly #awaitingReply = new Map<string, ReplyWatch>();
@@ -788,8 +787,9 @@ export class GatewayBrowserClient {
     } else {
       const first = this.#chatGrant(epoch, !wake);
       const silence = elapsedMs(this.#lastInboundActivityAt, now);
-      const eligible = first || this.#silentSendAt || !this.#client.hasPendingRequests;
-      const idle = !wake && this.#replyParts && eligible && silence >= IDLE_CHAT_SILENCE_MS;
+      const passive = this.#silentSendAt && !this.#silentSendAt.foreground;
+      const eligible = first || passive || !this.#client.hasPendingRequests;
+      const idle = !wake && this.#replyParts && eligible && silence >= 18_000;
       if (
         !wake &&
         elapsedMs(this.#lastInboundActivityAt, now) < this.#maxInboundSilenceMs &&
@@ -805,6 +805,7 @@ export class GatewayBrowserClient {
       );
       const confirmAfterMs = Math.ceil(timeoutMs / 2);
       probe = {
+        idle: Boolean(idle && !first && !epoch),
         started: now,
         confirmAfterMs,
         expiresAfterMs: confirmAfterMs + timeoutMs,
@@ -825,15 +826,15 @@ export class GatewayBrowserClient {
       if (start) {
         const ageMs = first?.chat ? elapsedMs(first, now) - INBOUND_SILENCE_CHECK_INTERVAL_MS : 0;
         const left = CHAT_WAIT_MS - Math.max(elapsedMs(start, now), ageMs);
-        const bounded = Math.min(probe.expiresAfterMs, CHAT_PROBE_WINDOW_MS);
+        const capMs = Math.min(probe.expiresAfterMs, CHAT_WAIT_MS - UNANSWERED_REQUEST_SILENCE_MS);
         if (slept || (wake && epoch && left > 0)) {
           const cap = left + 2 * INBOUND_SILENCE_CHECK_INTERVAL_MS;
           const grace = this.#unrepeatable.size || left > 0 ? 2 * WAKE_REPLY_GRACE_MS : dial;
-          probe.expiresAfterMs = first && !slept ? left : Math.min(bounded, Math.max(grace, left));
+          probe.expiresAfterMs = first && !slept ? left : Math.min(capMs, Math.max(grace, left));
           const read = Math.max(INBOUND_SILENCE_PROBE_TIMEOUT_MS, probe.expiresAfterMs);
           probe.recovery = cap > 0 ? Math.min(read, cap) : read;
         } else if (epoch) {
-          probe.expiresAfterMs = first ? Math.max(1, left) : bounded;
+          probe.expiresAfterMs = first ? Math.max(1, left) : capMs;
         } else {
           const normal = Math.min(probe.expiresAfterMs, 35_000 - WAKE_REPLY_GRACE_MS - silence);
           probe.expiresAfterMs = Math.max(normal, left + INBOUND_SILENCE_CHECK_INTERVAL_MS);
@@ -1168,13 +1169,15 @@ export class GatewayBrowserClient {
           !options?.background &&
           ((!longOperation && !options?.detachedCommand) || this.#supportsReceipts)
         ) {
+          this.#silentSendAt.foreground = true;
+          void (this.#inboundSilenceProbe?.idle && this.#clearInboundSilenceProbe());
           const probe = this.#inboundSilenceProbe;
           const chatSend = method === "chat.send" && !options?.detachedCommand;
           if (this.#replyParts && (openingHistory || chatSend)) {
             const window = options?.historyWindow;
             const send = isRecord(params) && params.sessionKey;
             const kind = !this.hello || window ? "history" : send ? "send" : undefined;
-            const granted = this.#replyParts && (kind || this.extendedChatWait);
+            const granted = kind || this.extendedChatWait;
             this.#silentSendAt.chatSent &&= this.#chatGrant(this.#silentSendAt.chatSent)?.chat;
             const held =
               this.#lastInboundActivityAt.pipeline?.chat ??

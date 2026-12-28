@@ -103,11 +103,11 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     const adopted = admission.startsWith("adopted");
     const boot = adopted && new EarlyGateway(options, "main", { limit: 20 }, location.href);
     const client = boot ? boot.client : createClient(options);
-    const cursorCase = admission === "cursor-delay";
-    const cursor = admission === "pipelined" || cursorCase;
+    const late = admission === "cursor-delay";
+    const cursor = admission === "pipelined" || late;
     const startup = cursor || admission === "queued" ? { beforeHello: true as const } : undefined;
     const send = link === "send";
-    const helloMs = cursorCase ? 10_040 : link === "slow" || send ? 2_400 : 30;
+    const helloMs = late ? 10_040 : link === "slow" || send ? 2_400 : 30;
     await preloadSessionMessageSubscriptions();
     const initial = { phase: startup ? "reconnecting" : "connected" } as const;
     const { gateway, publish } = harness.createGatewayHarness(client, undefined, { initial });
@@ -126,9 +126,8 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     const query = cursor ? { initialHistory: { cursor: "history" } } : openingHistory;
     const started = Date.now();
     const timing = () => expect(options.onRequestTiming);
-    const history = send
-      ? startChat(client, "chat.send")
-      : sessions.subscribeMessages("main", query, startup).catch(asError);
+    const subscribe = () => sessions.subscribeMessages("main", query, startup).catch(asError);
+    const history = send ? startChat(client, "chat.send") : subscribe();
     if (opening) {
       await vi.advanceTimersByTimeAsync(helloMs);
       expect(ws.sent).toHaveLength(cursor ? 2 : 1);
@@ -140,8 +139,7 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     expect(method).toBe(send ? "chat.send" : subscribeMethod);
     expect(params.initialHistory).toEqual(send ? undefined : query.initialHistory);
     const wake = admission.startsWith("wake");
-    const wakeDelay = admission === "wake-early" ? 999 : 0;
-    await vi.advanceTimersByTimeAsync(wake || cursorCase ? wakeDelay : 6_000);
+    await vi.advanceTimersByTimeAsync(admission === "wake-early" ? 999 : wake || late ? 0 : 6_000);
     if ((wake && !wakeBefore) || (cursor && link === "ping")) {
       expect(probes(ws)).toHaveLength(0);
       client.checkInboundSilence(true);
@@ -174,14 +172,14 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
         await vi.advanceTimersByTimeAsync(link === "ping" ? 2_400 : 0);
         ws.emitMessage(gatewaySuccessFrame(probes(ws)[0]!.id, {}));
       }
-      const read = cursorCase || admission.endsWith("mixed");
+      const read = late || admission.endsWith("mixed");
       const list = read && client.request("sessions.list", {}).catch(asError);
       const startupId = list && JSON.parse(ws.sent.at(-1)!).id;
       const queuedMs = admission === "queued" ? helloMs : 0;
-      const durationMs = cursorCase ? 35_540 : wake ? 36_500 : 36_000 + queuedMs;
+      const durationMs = late ? 35_540 : wake ? 36_500 : 36_000 + queuedMs;
       await vi.advanceTimersByTimeAsync(durationMs - 5_500 - (Date.now() - started));
       expect(ws.lastClose).toBeNull();
-      if (cursorCase) {
+      if (late) {
         expect(Date.now() - started).toBe(30_040);
         expect(probes(ws)).toHaveLength(2);
       }
@@ -244,10 +242,8 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     void (next === "probing" && client.checkInboundSilence(true));
     const method = approval ? subscribeMethod : "sessions.list";
     const params = approval ? { key: "main", includeApprovals: true } : {};
-    const later =
-      next === "send"
-        ? startChat(client, "chat.send")
-        : client.request(method, params, approval ? { timeoutMs: 60_000 } : undefined);
+    const read = () => client.request(method, params, approval ? { timeoutMs: 60_000 } : undefined);
+    const later = next === "send" ? startChat(client, "chat.send") : read();
     const laterId = JSON.parse(ws.sent.at(-1)!).id;
     const deadline = approval ? 58_000 : next === "send" ? 57_000 : 45_000;
     await vi.advanceTimersByTimeAsync(deadline - 24_001);

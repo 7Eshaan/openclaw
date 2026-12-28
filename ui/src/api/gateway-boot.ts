@@ -213,17 +213,17 @@ export class EarlyGateway {
     }
     const historyMatches = JSON.stringify(options.initialHistory) === JSON.stringify(this.history);
     this.claim = this.owner && owns ? (extend) => (!extend || historyMatches) && live() : undefined;
-    let release: (() => Promise<void>) | undefined;
+    const release: GatewaySessionMessageSubscription[] = [];
     try {
       const subscription = await pending;
       const runtime = this.subscriptionRuntime;
       if (!this.active || !runtime || (owns && !live())) {
-        release = runtime && (() => runtime.releaseGatewaySessionMessageSubscription(subscription));
+        release.push(subscription);
         throw new Error("Early Gateway retired");
       }
       if (options.includeLiveToolOutput) {
         void (this.claim?.() && this.drain());
-        release = () => runtime.releaseGatewaySessionMessageSubscription(subscription);
+        release.push(subscription);
         const upgraded = await runtime
           .getGatewaySessionMessageSubscriptionCoordinator(this.client)
           .acquire(this.sessionKey, {
@@ -235,7 +235,7 @@ export class EarlyGateway {
           this.claim?.() === false ||
           (upgraded.approvalReplay !== undefined && !this.retain(upgraded.approvalReplay))
         ) {
-          await runtime.releaseGatewaySessionMessageSubscription(upgraded);
+          release.push(upgraded);
           throw new Error("Early Gateway connection retired");
         }
         return upgraded;
@@ -247,7 +247,9 @@ export class EarlyGateway {
     } finally {
       this.claim = undefined;
       this.drain();
-      await release?.();
+      for (const handle of release) {
+        await this.subscriptionRuntime?.releaseGatewaySessionMessageSubscription(handle);
+      }
     }
   }
 
