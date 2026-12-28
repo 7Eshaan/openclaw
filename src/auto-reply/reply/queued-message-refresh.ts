@@ -180,6 +180,7 @@ export function bindQueuedQuotedMediaRefresh(
     },
   };
   const persistedLayout = params.input.mediaImageLayout;
+  let previous: { prompt: string; original: string } | undefined;
   source.refreshQueuedMessage = async (prompt) => {
     const snapshot = target.snapshot?.();
     const omittedMediaIndexes =
@@ -190,7 +191,8 @@ export function bindQueuedQuotedMediaRefresh(
             ),
           )
         : undefined;
-    const edit = await refresh?.(prompt, omittedMediaIndexes);
+    const original = prompt === previous?.prompt ? previous.original : prompt;
+    const edit = await refresh?.(original, omittedMediaIndexes);
     if (recorder.hasPersisted() || recorder.getPendingInputMessage?.()) {
       return edit;
     }
@@ -228,6 +230,9 @@ export function bindQueuedQuotedMediaRefresh(
     const message = await recorder.resolveMessage();
     if (!message) {
       return edit;
+    }
+    if (edit) {
+      previous = { prompt: nextPrompt, original };
     }
     Object.assign(source, attachments, { prompt: nextPrompt, transcriptPrompt });
     return {

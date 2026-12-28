@@ -1,7 +1,9 @@
+import path from "node:path";
 import { assert, expect, it } from "vitest";
 import { normalizeMessage } from "../../../ui/src/lib/chat/message-normalizer.js";
 import { projectChatDisplayMessages } from "../../gateway/chat-display-projection.js";
 import { applyMediaUnderstanding } from "../../media-understanding/apply.js";
+import { withMediaFixture } from "../../media-understanding/runner.test-utils.js";
 import { readPersistedMediaFacts } from "../../media/media-facts.js";
 import {
   buildPersistedUserTurnMessage,
@@ -102,5 +104,65 @@ it.each([
     expect(reloaded).toEqual(captured);
     const [historical] = projectChatDisplayMessages([{ role: "user", content: framed }]);
     expect(historical).toMatchObject({ content: framed });
+  },
+);
+
+it.each([false, true])(
+  "refreshes a queued document caption after self-serve path approval=%s",
+  async (approved) => {
+    await withMediaFixture(
+      {
+        filePrefix: "queued-document-caption",
+        extension: "doc",
+        mediaType: "application/msword",
+        fileContents: Buffer.from("Root Entry WordDocument legacy preview"),
+      },
+      async ({ ctx: mediaContext, mediaPath }) => {
+        const ctx = baseParams(
+          createPreparedReplyTurn("Original caption", {
+            Provider: "telegram",
+            ChatType: "direct",
+            media: mediaContext.media,
+          }),
+        ).ctx;
+        const result = await applyMediaUnderstanding({
+          ctx,
+          cfg: {},
+          workspaceDir: path.dirname(mediaPath),
+          processingMode: "files-only",
+          selfServeLocalPaths: false,
+        });
+        const sessionCtx = { ...ctx };
+        const stagedPath = "media/inbound/approved.doc";
+        result.enableLocalPathSelfServe?.(
+          [ctx, sessionCtx],
+          new Map(approved ? [[0, stagedPath]] : []),
+        );
+        const { buildPromptBodies } = await prepareReadyReply({
+          ctx,
+          sessionCtx,
+          opts: {
+            turnAdoptionLifecycle: {
+              admission: "exclusive",
+              readQueuedEdit: async () => "Edited caption",
+              onAdopted: () => {},
+            },
+          },
+        });
+        const refreshed = await buildPromptBodies({}).readEditedBodies?.();
+        expect(refreshed).toBeDefined();
+        for (const text of [refreshed?.prompt, refreshed?.transcriptPrompt, refreshed?.text]) {
+          expect(text).toContain("Edited caption");
+          expect(text).not.toContain("Original caption");
+          if (approved) {
+            expect(text).toContain(stagedPath);
+            expect(text).not.toContain("PDF and plain-text attachments can be read");
+          } else {
+            expect(text).not.toContain("approved local file path");
+            expect(text).toContain("PDF and plain-text attachments can be read");
+          }
+        }
+      },
+    );
   },
 );

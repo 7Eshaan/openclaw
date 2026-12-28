@@ -228,6 +228,7 @@ export async function extractFileContext(params: {
     blocks.push({
       text,
       consumesMarkerBudget: isSkippedFileOutcome(outcome),
+      attachmentIndex: attachment.index,
     });
     if (outcome.kind === "unsupported-format" && outcome.localPath) {
       const fallback = renderFileAttachmentOutcome(outcome, { selfServeLocalPath: false });

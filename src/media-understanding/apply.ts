@@ -349,6 +349,11 @@ export async function applyMediaUnderstanding(params: {
                       context[field] = value.replace(upgrade.fallback, selfServe);
                     }
                   }
+                  for (const block of context.MediaUnderstandingContextBlocks ?? []) {
+                    if (block.attachmentIndex === upgrade.attachmentIndex) {
+                      block.text = selfServe;
+                    }
+                  }
                 }
               }
             },
