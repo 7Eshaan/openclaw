@@ -3,7 +3,6 @@ import {
   DEFAULT_PREAUTH_HANDSHAKE_TIMEOUT_MS,
   DEFAULT_GATEWAY_REQUEST_TIMEOUT_MS,
   GatewayProtocolRequestTimeoutError,
-  type GatewaySessionMessageRequestClient,
   GATEWAY_CLIENT_NAMES,
   GatewayProtocolClient,
   GatewayProtocolRequestError,
@@ -198,7 +197,7 @@ export class GatewayBrowserClient {
   #pendingFeatures?: GatewayHelloOk["features"];
   #connectionHello: GatewayHelloOk | null = null;
   #replyParts?: SessionReplyParts;
-  #lastInboundActivityAt = watchTime();
+  #lastInboundActivityAt: WatchTime & { pipeline?: ReplyWatch } = watchTime();
   #silenceCheckedAt = watchTime();
   #silentSendAt: (WatchTime & { chatSent?: WatchTime }) | null = null;
   extendedChatWait = false;
@@ -646,7 +645,8 @@ export class GatewayBrowserClient {
     this.#opts.offlineRecoveryAuth = resolveBootRecordAuth(hello.auth, plan.explicitGatewayToken);
     this.#offlineStorageRetired = false;
     this.#initializeInboundActivity(hello.policy?.tickIntervalMs);
-    this.#awaitingReply.values().next().value?.window?.();
+    this.#lastInboundActivityAt.pipeline = this.#awaitingReply.values().next().value;
+    this.#lastInboundActivityAt.pipeline?.window?.();
     this.#deviceTokenRetry = undefined;
     this.#opts.bootstrapToken = undefined;
     this.#opts.bootstrapProfile = undefined;
@@ -764,7 +764,8 @@ export class GatewayBrowserClient {
       }
       return;
     }
-    const epoch = this.#silentSendAt?.chatSent;
+    const pipeline = this.#lastInboundActivityAt.pipeline?.chat;
+    const epoch = this.#silentSendAt?.chatSent ?? pipeline;
     const dial = this.#inboundSilenceProbe ? WAKE_DIAL_TIMEOUT_MS : UNANSWERED_REQUEST_SILENCE_MS;
     const slept = wake && this.#checkSleepGap(now);
     if (this.#firstReplyTimer === undefined && this.#awaitingReply.size > 0) {
@@ -787,8 +788,9 @@ export class GatewayBrowserClient {
       probe.confirmAfterMs = null;
     } else {
       const first = this.#chatGrant(epoch, !wake);
-      const quiet = !this.#silentSendAt && this.#replyParts && !this.#awaitingReply.size;
-      const idle = !wake && !epoch && (first?.kind === "history" || quiet);
+      const quiet =
+        !this.#silentSendAt && (first || (this.#replyParts && !this.#awaitingReply.size));
+      const idle = !wake && (pipeline || quiet);
       if (
         !wake &&
         elapsedMs(this.#lastInboundActivityAt, now) < this.#maxInboundSilenceMs &&
@@ -824,7 +826,7 @@ export class GatewayBrowserClient {
       if (start) {
         const ageMs = first ? elapsedMs(first, now) - INBOUND_SILENCE_CHECK_INTERVAL_MS : 0;
         const left = CHAT_WAIT_MS - Math.max(elapsedMs(start, now), ageMs);
-        const normal = idle ? 1 : probe.expiresAfterMs;
+        const normal = probe.expiresAfterMs;
         const bounded = Math.min(normal, CHAT_PROBE_WINDOW_MS);
         if (slept || (wake && epoch && left > 0)) {
           const cap = left + 2 * INBOUND_SILENCE_CHECK_INTERVAL_MS;
@@ -1079,38 +1081,31 @@ export class GatewayBrowserClient {
     this.#client.closeSocket(CONNECT_FAILED_CLOSE_CODE, `pairing ${decision}`);
   }
 
-  readonly sessionMessageRequests: GatewaySessionMessageRequestClient = {
-    request: async <T>(method: string, params: unknown, opts?: GatewayProtocolRequestOptions) => {
-      const timeoutMs = DEFAULT_GATEWAY_REQUEST_TIMEOUT_MS;
-      const opening = opts?.initialHistoryResponseWindow === true && this.#replyParts;
-      if (!opening || opts.signal || opts.timeoutMs !== timeoutMs) {
-        return this.request<T>(method, params, opts);
-      }
-      const controller = new AbortController();
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const abort = () => controller.abort();
-      const grace = UNANSWERED_REQUEST_SILENCE_MS;
-      const expire = () =>
-        this.#inboundSilenceProbe ? (timer = setTimeout(abort, grace)) : abort();
-      try {
-        return await this.request<T>(method, params, {
-          ...opts,
-          timeoutMs: FIRST_REPLY_TIMEOUT_MS,
-          signal: controller.signal,
-          historyWindow: (receiving) =>
-            receiving || this.extendedChatWait
-              ? clearTimeout(timer)
-              : this.#connectionHello && (timer ??= setTimeout(expire, timeoutMs)),
-        });
-      } catch (error) {
-        throw controller.signal.aborted
-          ? new GatewayProtocolRequestTimeoutError({ method, timeoutMs, requestSent: true })
-          : error;
-      } finally {
-        clearTimeout(timer);
-      }
-    },
-  };
+  async #openHistory<T>(method: string, params: unknown, opts: GatewayProtocolRequestOptions) {
+    const timeoutMs = DEFAULT_GATEWAY_REQUEST_TIMEOUT_MS;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const abort = () => controller.abort();
+    const grace = UNANSWERED_REQUEST_SILENCE_MS;
+    const expire = () => (this.#inboundSilenceProbe ? (timer = setTimeout(abort, grace)) : abort());
+    try {
+      return await this.request<T>(method, params, {
+        ...opts,
+        timeoutMs: FIRST_REPLY_TIMEOUT_MS,
+        signal: controller.signal,
+        historyWindow: (receiving) =>
+          receiving || this.extendedChatWait
+            ? clearTimeout(timer)
+            : this.#connectionHello && (timer ??= setTimeout(expire, timeoutMs)),
+      });
+    } catch (error) {
+      throw controller.signal.aborted
+        ? new GatewayProtocolRequestTimeoutError({ method, timeoutMs, requestSent: true })
+        : error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 
   get #supportsReceipts() {
     return this.#connectionHello?.features?.capabilities?.includes(LONG_OPERATION_RECEIPTS);
@@ -1132,6 +1127,19 @@ export class GatewayBrowserClient {
       method === "sessions.observer.visibility" ||
       method === "sessions.viewers.set";
     const timeoutMs = options?.timeoutMs;
+    if (
+      method === "sessions.messages.subscribe" &&
+      this.#replyParts &&
+      options?.initialHistoryResponseWindow === true &&
+      !options.signal &&
+      !options.background &&
+      timeoutMs === DEFAULT_GATEWAY_REQUEST_TIMEOUT_MS &&
+      isRecord(params) &&
+      isRecord(params.initialHistory) &&
+      (params.subscriptionId || (!this.hello && typeof params.initialHistory.cursor === "string"))
+    ) {
+      return this.#openHistory<T>(method, params, options);
+    }
     const requestOptions: GatewayProtocolRequestOptions = {
       ...options,
       timeoutMs: presenceReport
@@ -1165,7 +1173,9 @@ export class GatewayBrowserClient {
             const send = isRecord(params) && params.sessionKey;
             const kind = !this.hello || window ? "history" : send ? "send" : undefined;
             const granted = this.#replyParts && (kind || this.extendedChatWait);
-            const held = probe?.recovery && this.#chatGrant("active")?.chat;
+            const held =
+              this.#lastInboundActivityAt.pipeline?.chat ??
+              (probe?.recovery && this.#chatGrant("active")?.chat);
             this.#checkSleepGap(now, !held && !this.#silentSendAt.chatSent);
             if (!held && probe && !probe.abort.signal.aborted && !this.#silentSendAt.chatSent) {
               const cap = elapsedMs(probe.started, now) + CHAT_WAIT_MS;

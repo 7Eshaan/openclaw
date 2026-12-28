@@ -32,8 +32,6 @@ function buildTranscriptMutationParams(sessionKey: string, agentId?: string | nu
   return { sessionKey: key, ...owner };
 }
 
-const sessionRequests = (client: GatewayBrowserClient) => client.sessionMessageRequests ?? client;
-
 type SubscriptionRuntime = typeof import("./session-message-subscriptions.runtime.ts");
 let subscriptionRuntime: SubscriptionRuntime | undefined;
 let subscriptionRuntimeLoading: Promise<SubscriptionRuntime> | undefined;
@@ -239,7 +237,7 @@ export function createSessionScopedOperations(host: SessionScopedOperationsHost)
       const subscription =
         (early ? await early : null) ??
         (await runtime
-          .getGatewaySessionMessageSubscriptionCoordinator(sessionRequests(client), {
+          .getGatewaySessionMessageSubscriptionCoordinator(client, {
             keysEquivalent: areUiSessionKeysEquivalent,
           })
           .acquire(normalizedKey, {
@@ -262,8 +260,7 @@ export function createSessionScopedOperations(host: SessionScopedOperationsHost)
     unsubscribeMessages,
     retireConnection: (previousClient: GatewayBrowserClient | null) => {
       if (previousClient) {
-        const requests = sessionRequests(previousClient);
-        subscriptionRuntime?.resetGatewaySessionMessageSubscriptionCoordinator(requests);
+        subscriptionRuntime?.resetGatewaySessionMessageSubscriptionCoordinator(previousClient);
       }
       ownedSubscriptions.clear();
       cleanupRetries.clear();

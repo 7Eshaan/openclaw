@@ -84,7 +84,7 @@ function startChat(client: GatewayBrowserClient, method: string) {
   const send = { sessionKey: "main", message: "test", idempotencyKey: "single" };
   return method === "chat.send"
     ? client.request(method, send, { timeoutMs: 300_000, resentOnReconnect: true }).catch(asError)
-    : coordinator(client.sessionMessageRequests).acquire("main", openingHistory).catch(asError);
+    : coordinator(client).acquire("main", openingHistory).catch(asError);
 }
 
 describe("GatewayBrowserClient heartbeat recovery", () => {
@@ -203,7 +203,7 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     expect(ws.sent.filter((raw) => JSON.parse(raw).method === method)).toHaveLength(1);
     expect(ws.lastClose).toBeNull();
     expect(wsInstances.filter((s) => send || s.lastClose?.reason !== "wake check")).toHaveLength(1);
-    const owner = coordinator(client.sessionMessageRequests);
+    const owner = coordinator(client);
     publish(false, null);
     await expect(owner.acquire("main")).rejects.toThrow("replaced Gateway connection");
     client.stop();
@@ -296,8 +296,7 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
       const timeoutMs = early === "timeout12" ? 12_000 : early ? 3_000 : send ? 300_000 : 30_000;
       const abort = early === "abort" ? new AbortController() : undefined;
       const options = { timeoutMs, signal: abort?.signal, initialHistoryResponseWindow };
-      const owner = early && initialHistoryResponseWindow ? client.sessionMessageRequests : client;
-      const pending = method !== "idle" && owner.request(method, params, options).catch(asError);
+      const pending = method !== "idle" && client.request(method, params, options).catch(asError);
       abort?.abort();
       await vi.advanceTimersByTimeAsync(deadline - 1);
       expect(probes(ws)).toHaveLength(before + 2);

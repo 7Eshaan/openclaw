@@ -133,7 +133,7 @@ export class EarlyGateway {
         }
         this.subscriptionRuntime = runtime;
         return runtime
-          .getGatewaySessionMessageSubscriptionCoordinator(this.client.sessionMessageRequests, {
+          .getGatewaySessionMessageSubscriptionCoordinator(this.client, {
             keysEquivalent: areUiSessionKeysEquivalent,
           })
           .acquire(this.sessionKey, {
@@ -225,7 +225,7 @@ export class EarlyGateway {
         void (this.claim?.() && this.drain());
         release = () => runtime.releaseGatewaySessionMessageSubscription(subscription);
         const upgraded = await runtime
-          .getGatewaySessionMessageSubscriptionCoordinator(this.client.sessionMessageRequests)
+          .getGatewaySessionMessageSubscriptionCoordinator(this.client)
           .acquire(this.sessionKey, {
             includeApprovals: subscription.includeApprovals,
             includeLiveToolOutput: true,
@@ -309,8 +309,7 @@ export class EarlyGateway {
     this.events = [];
     this.bytes = 0;
     this.subscription = undefined;
-    const requests = this.client.sessionMessageRequests;
-    this.subscriptionRuntime?.resetGatewaySessionMessageSubscriptionCoordinator(requests);
+    this.subscriptionRuntime?.resetGatewaySessionMessageSubscriptionCoordinator(this.client);
   }
 }
 
