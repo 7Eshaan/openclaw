@@ -788,13 +788,13 @@ export class GatewayBrowserClient {
       probe.confirmAfterMs = null;
     } else {
       const first = this.#chatGrant(epoch, !wake);
-      const quiet =
-        !this.#silentSendAt && (first || (this.#replyParts && !this.#awaitingReply.size));
-      const idle = !wake && (pipeline || quiet);
+      const quiet = elapsedMs(this.#lastInboundActivityAt, now) >= IDLE_CHAT_SILENCE_MS;
+      const eligible = first || this.#silentSendAt || !this.#client.hasPendingRequests;
+      const idle = !wake && this.#replyParts && quiet && eligible;
       if (
         !wake &&
         elapsedMs(this.#lastInboundActivityAt, now) < this.#maxInboundSilenceMs &&
-        (!idle || elapsedMs(this.#lastInboundActivityAt, now) < IDLE_CHAT_SILENCE_MS) &&
+        !idle &&
         (this.#silentSendAt === null ||
           elapsedMs(this.#silentSendAt, now) < UNANSWERED_REQUEST_SILENCE_MS)
       ) {
@@ -1175,7 +1175,9 @@ export class GatewayBrowserClient {
             const granted = this.#replyParts && (kind || this.extendedChatWait);
             const held =
               this.#lastInboundActivityAt.pipeline?.chat ??
-              (probe?.recovery && this.#chatGrant("active")?.chat);
+              (probe?.recovery
+                ? this.#chatGrant("active")?.chat
+                : !this.#silentSendAt.chatSent && this.#chatGrant() && this.#lastInboundActivityAt);
             this.#checkSleepGap(now, !held && !this.#silentSendAt.chatSent);
             if (!held && probe && !probe.abort.signal.aborted && !this.#silentSendAt.chatSent) {
               const cap = elapsedMs(probe.started, now) + CHAT_WAIT_MS;
