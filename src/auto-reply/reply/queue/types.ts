@@ -92,7 +92,10 @@ export function bindQueuedGroupHistory(
 }
 
 export type QueuedSteeringContext = SteeringInboundContext & {
-  refreshQueuedMessage?: (prompt: string) => Promise<
+  refreshQueuedMessage?: (
+    prompt: string,
+    omittedMediaIndexes?: ReadonlySet<number>,
+  ) => Promise<
     | {
         prompt: string;
         transcriptPrompt: string;
@@ -114,7 +117,6 @@ export type QueuedThreadStarter = {
 
 export type InternalFollowupRun = FollowupRun & {
   voiceTranscript?: string;
-  restoredVoicePrompt?: true;
   turnAdoptionLifecycle?: FollowupRun["turnAdoptionLifecycle"] & {
     queuedThreadStarter?: QueuedThreadStarter;
   };

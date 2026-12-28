@@ -16,6 +16,7 @@ vi.mock("./reply-tool-authority.js", async (importOriginal) => ({
 }));
 import { expectDefined } from "@openclaw/normalization-core";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { formatMediaUnderstandingBody } from "../../../packages/media-understanding-common/src/format.js";
 import * as runFixtures from "../../agents/admitted-run-context.test-support.js";
 import { splitExtraSystemPrompt } from "../../agents/internal-runtime-context.js";
 import { sessionManagerReleaseTranscript } from "../../agents/sessions/session-manager-core.js";
@@ -1539,176 +1540,255 @@ describe("runPreparedReply media-only handling", () => {
     });
   });
 
-  it.each(["steer", "followup", "collect", "restored", "captionless", "direct"] as const)(
-    "projects quoted attachments before %s persistence",
-    async (mode) => {
-      const key = `withdrawn-media-${mode}`;
-      let withdrawn = mode === "restored";
-      const entry = {
-        messageId: "alice-photo",
-        sender: "Alice",
-        body: mode === "captionless" ? "" : "Caption",
-      };
-      const pending: QueuedGroupHistory = {
-        owner: Symbol("quoted-media"),
-        key,
-        includesSender: () => true,
-        own: [],
-        carried: [],
-        spare: 0,
-        retainQueuedRows: () => (row) => row.body,
-        replyTarget: {
-          entry,
-          original: "Quoted caption",
-          snapshot: () =>
-            withdrawn ? { messageId: "alice-photo", senderIds: ["alice"], body: null } : undefined,
-          renderEdit: () => (withdrawn ? { quote: "Withdrawn quote" } : undefined),
-        },
-      };
-      vi.mocked(buildInboundUserContext).mockReturnValue({
-        text: "Quoted caption",
-        hasHistory: false,
-        pendingGroupHistory: pending,
-      });
-      const quoted = {
-        path: "/tmp/alice-photo.png",
-        contentType: "image/png",
-        ...(mode === "direct" ? {} : { source: "quote" as const, messageId: "alice-photo" }),
-      };
-      const image = { type: "image" as const, data: "cXVvdGVk", mimeType: "image/png" };
+  const quotedMediaCases = [
+    "steer",
+    "followup",
+    "collect",
+    "restored",
+    "captionless",
+    "direct",
+    "described",
+    "described-mixed",
+    "described-edited",
+  ] as const;
+  it.each(quotedMediaCases)("projects quoted attachments before %s persistence", async (mode) => {
+    const key = `withdrawn-media-${mode}`;
+    let withdrawn = mode === "restored";
+    const entry = {
+      messageId: "alice-photo",
+      sender: "Alice",
+      body: mode === "captionless" ? "" : "Caption",
+    };
+    const pending: QueuedGroupHistory = {
+      owner: Symbol("quoted-media"),
+      key,
+      includesSender: () => true,
+      own: [],
+      carried: [],
+      spare: 0,
+      retainQueuedRows: () => (row) => row.body,
+      replyTarget: {
+        entry,
+        original: "Quoted caption",
+        snapshot: () =>
+          withdrawn ? { messageId: "alice-photo", senderIds: ["alice"], body: null } : undefined,
+        renderEdit: () => (withdrawn ? { quote: "Withdrawn quote" } : undefined),
+      },
+    };
+    vi.mocked(buildInboundUserContext).mockReturnValue({
+      text: "Quoted caption",
+      hasHistory: false,
+      pendingGroupHistory: pending,
+    });
+    const quoted = {
+      path: "/tmp/alice-photo.png",
+      contentType: "image/png",
+      ...(mode === "direct" ? {} : { source: "quote" as const, messageId: "alice-photo" }),
+    };
+    const described =
+      mode === "described" || mode === "described-mixed" || mode === "described-edited";
+    const mixed = mode === "described-mixed";
+    const raw = "Describe this. Keep [Image] in my text.";
+    const media = [
+      quoted,
+      ...(mixed ? [{ path: "/tmp/retained-photo.png", contentType: "image/png" }] : []),
+    ];
+    const outputs = described
+      ? [
+          {
+            kind: "image.description" as const,
+            attachmentIndex: 0,
+            provider: "fixture",
+            text: "WITHDRAWN_DETAIL",
+          },
+          ...(mixed
+            ? [
+                {
+                  kind: "image.description" as const,
+                  attachmentIndex: 1,
+                  provider: "fixture",
+                  text: "Retained description",
+                },
+              ]
+            : []),
+        ]
+      : [];
+    const body = formatMediaUnderstandingBody({ body: raw, outputs });
+    const image = { type: "image" as const, data: "cXVvdGVk", mimeType: "image/png" };
+    if (!described) {
       vi.mocked(resolveAgentTurnAttachments).mockResolvedValueOnce({
         attachments: [{ data: image.data, mediaType: image.mimeType }],
         attachmentIndexes: [0],
         recentHistoryImages: [],
       });
-      await runPrepared({
-        ...turn(
-          "Describe this",
-          { OriginatingChannel: "whatsapp", OriginatingTo: "group@g.us", ChatType: "group" },
-          { Provider: "whatsapp", media: [quoted] },
-          { media: [quoted] },
-        ),
-        sessionKey: key,
-      });
-      const source: InternalFollowupRun = requireRunReplyAgentCall().followupRun;
-      const recorder = expectDefined(source.userTurnTranscriptRecorder, "quoted input recorder");
-      await recorder.resolveMessage();
-      expect(source.images).toEqual([image]);
-      withdrawn = mode !== "captionless";
-      if (mode === "captionless" || mode === "direct") {
-        await source.refreshQueuedMessage?.(source.prompt);
-        expect(source.images).toEqual([image]);
-        expect(source.prompt).toContain("alice-photo.png");
-        expect(await recorder.resolveMessage()).toHaveProperty("__openclaw.media", [
-          expect.objectContaining({ path: "/tmp/alice-photo.png" }),
-        ]);
-        return;
-      }
-      if (mode === "steer" || mode === "restored") {
-        const refreshed = await source.refreshQueuedMessage?.(source.prompt);
-        expect(refreshed?.attachments?.images).toEqual([]);
-        expect(refreshed?.prompt).not.toContain("alice-photo.png");
-        expect(await recorder.resolveMessage()).not.toHaveProperty("__openclaw.media");
-        return;
-      }
-      await replaceSessionEntry(
-        { agentId: "default", sessionKey: key, storePath: resolveSessionStorePathCore() },
-        { sessionId: source.run.sessionId, updatedAt: 1 },
-      );
-      expect(enqueueFollowupRun(key, source, { mode, debounceMs: 0 })).toBe(true);
-      const others: FollowupRun[] = [];
-      if (mode === "collect") {
-        for (const validQuote of [false, true]) {
-          vi.mocked(buildInboundUserContext).mockReturnValue({
-            text: validQuote ? "Valid quote" : "",
-            hasHistory: false,
-            pendingGroupHistory: validQuote
-              ? {
-                  ...pending,
-                  active: undefined,
-                  replyTarget: {
-                    entry: { messageId: "other-photo", sender: "Carol", body: "" },
-                    original: "Valid quote",
-                    snapshot: () => undefined,
-                    renderEdit: () => undefined,
-                  },
-                }
-              : undefined,
-          });
-          const media = {
-            path: validQuote ? "/tmp/valid-quote.png" : "/tmp/direct.png",
-            contentType: "image/png",
-            ...(validQuote ? { source: "quote" as const, messageId: "other-photo" } : {}),
-          };
-          vi.mocked(resolveAgentTurnAttachments).mockResolvedValueOnce({
-            attachments: [{ data: validQuote ? "dmFsaWQ=" : "ZGlyZWN0", mediaType: "image/png" }],
-            attachmentIndexes: [0],
-            recentHistoryImages: [],
-          });
-          await runPrepared({
-            ...turn(
-              "Keep this photo",
-              { OriginatingChannel: "whatsapp", OriginatingTo: "group@g.us", ChatType: "group" },
-              { Provider: "whatsapp", media: [media] },
-              { media: [media] },
-            ),
-            sessionKey: key,
-            sessionId: source.run.sessionId,
-          });
-          const other = requireRunReplyAgentCall(-1).followupRun;
-          expect(enqueueFollowupRun(key, other, { mode, debounceMs: 0 })).toBe(true);
-          others.push(other);
-        }
-      }
-      let submitted: InternalFollowupRun | undefined;
-      let recorded: PersistedUserTurnMessage | undefined;
-      getFollowupTurnTestState().execute.mockImplementationOnce(
-        async ({ followupRun }: { followupRun: InternalFollowupRun }) => {
-          submitted = followupRun;
-          recorded = await followupRun.userTurnTranscriptRecorder?.resolveMessage();
-          return { runId: key, outcome: { kind: "rejected", payload: { text: "done" } } };
+    }
+    await runPrepared({
+      ...turn(
+        body,
+        {
+          OriginatingChannel: "whatsapp",
+          OriginatingTo: "group@g.us",
+          ChatType: "group",
+          RawBody: raw,
+          CommandBody: raw,
         },
+        { Provider: "whatsapp", media, MediaUnderstanding: outputs },
+        { media, MediaUnderstanding: outputs },
+      ),
+      sessionKey: key,
+      abortedLastRun: mode === "described-edited",
+      opts:
+        mode === "described-edited"
+          ? {
+              turnAdoptionLifecycle: {
+                admission: "exclusive",
+                onAdopted: () => {},
+                readQueuedEdit: async () => "Updated question. Keep [Image] in my text.",
+              },
+            }
+          : undefined,
+    });
+    const source: InternalFollowupRun = requireRunReplyAgentCall().followupRun;
+    const recorder = expectDefined(source.userTurnTranscriptRecorder, "quoted input recorder");
+    await recorder.resolveMessage();
+    expect(source.images ?? []).toEqual(described ? [] : [image]);
+    withdrawn = mode !== "captionless";
+    if (mode === "captionless" || mode === "direct") {
+      await source.refreshQueuedMessage?.(source.prompt);
+      expect(source.images).toEqual([image]);
+      expect(source.prompt).toContain("alice-photo.png");
+      expect(await recorder.resolveMessage()).toHaveProperty("__openclaw.media", [
+        expect.objectContaining({ path: "/tmp/alice-photo.png" }),
+      ]);
+      return;
+    }
+    if (mode === "described" || mode === "described-mixed" || mode === "described-edited") {
+      const refreshed = await source.refreshQueuedMessage?.(
+        mode === "described-edited" ? requireRunReplyAgentCall().commandBody : source.prompt,
       );
-      let failure: unknown;
-      scheduleFollowupDrain(key, async (queued) => {
-        try {
-          await executeQueuedFollowupTurnForTest(queued, { runId: key, admit: true });
-        } catch (error) {
-          failure = error;
-        }
-      });
-      await Promise.all(
-        [source, ...others].map(
-          (item) => expectDefined(item.controllerInput, "queued input").settlement.promise,
-        ),
-      );
-      expect(failure).toBeUndefined();
-      expect(getFollowupTurnTestState().execute).toHaveBeenCalledOnce();
-      const followupRun = expectDefined(submitted, "submitted queued media");
-      expect(followupRun.images).toEqual(
-        mode === "collect"
-          ? [
-              { type: "image", data: "ZGlyZWN0", mimeType: "image/png" },
-              { type: "image", data: "dmFsaWQ=", mimeType: "image/png" },
-            ]
-          : [],
-      );
-      expect(
-        JSON.stringify({ prompt: followupRun.prompt, media: followupRun.media }),
-      ).not.toContain("alice-photo.png");
-      expect(JSON.stringify(recorded)).not.toContain("alice-photo.png");
-      if (mode === "collect") {
-        expect(recorded).toHaveProperty("__openclaw.media", [
-          expect.objectContaining({ path: "/tmp/direct.png" }),
-          expect.objectContaining({ path: "/tmp/valid-quote.png" }),
-        ]);
-        expect(followupRun.mediaImageLayout?.slots).toEqual([
-          { kind: "inline", factIndex: 0 },
-          { kind: "inline", factIndex: 1 },
-        ]);
+      if (mode === "described-edited") {
+        expect(refreshed?.prompt).toContain("previous agent run was interrupted");
       }
-    },
-  );
+      const recorded = await recorder.resolveMessage();
+      for (const text of [refreshed?.prompt, refreshed?.transcriptPrompt, recorded?.content]) {
+        expect(text).not.toContain("WITHDRAWN_DETAIL");
+        expect(text).toContain(
+          mode === "described-edited" ? "Updated question. Keep [Image] in my text." : raw,
+        );
+        if (mixed) {
+          expect(text).toContain("Retained description");
+        }
+      }
+      expect(JSON.stringify(recorded)).not.toContain("alice-photo.png");
+      expect(refreshed?.prompt).not.toContain("alice-photo.png");
+      return;
+    }
+    if (mode === "steer" || mode === "restored") {
+      const refreshed = await source.refreshQueuedMessage?.(source.prompt);
+      expect(refreshed?.attachments?.images).toEqual([]);
+      expect(refreshed?.prompt).not.toContain("alice-photo.png");
+      expect(await recorder.resolveMessage()).not.toHaveProperty("__openclaw.media");
+      return;
+    }
+    await replaceSessionEntry(
+      { agentId: "default", sessionKey: key, storePath: resolveSessionStorePathCore() },
+      { sessionId: source.run.sessionId, updatedAt: 1 },
+    );
+    expect(enqueueFollowupRun(key, source, { mode, debounceMs: 0 })).toBe(true);
+    const others: FollowupRun[] = [];
+    if (mode === "collect") {
+      for (const validQuote of [false, true]) {
+        vi.mocked(buildInboundUserContext).mockReturnValue({
+          text: validQuote ? "Valid quote" : "",
+          hasHistory: false,
+          pendingGroupHistory: validQuote
+            ? {
+                ...pending,
+                active: undefined,
+                replyTarget: {
+                  entry: { messageId: "other-photo", sender: "Carol", body: "" },
+                  original: "Valid quote",
+                  snapshot: () => undefined,
+                  renderEdit: () => undefined,
+                },
+              }
+            : undefined,
+        });
+        const retainedMedia = {
+          path: validQuote ? "/tmp/valid-quote.png" : "/tmp/direct.png",
+          contentType: "image/png",
+          ...(validQuote ? { source: "quote" as const, messageId: "other-photo" } : {}),
+        };
+        vi.mocked(resolveAgentTurnAttachments).mockResolvedValueOnce({
+          attachments: [{ data: validQuote ? "dmFsaWQ=" : "ZGlyZWN0", mediaType: "image/png" }],
+          attachmentIndexes: [0],
+          recentHistoryImages: [],
+        });
+        await runPrepared({
+          ...turn(
+            "Keep this photo",
+            { OriginatingChannel: "whatsapp", OriginatingTo: "group@g.us", ChatType: "group" },
+            { Provider: "whatsapp", media: [retainedMedia] },
+            { media: [retainedMedia] },
+          ),
+          sessionKey: key,
+          sessionId: source.run.sessionId,
+        });
+        const other = requireRunReplyAgentCall(-1).followupRun;
+        expect(enqueueFollowupRun(key, other, { mode, debounceMs: 0 })).toBe(true);
+        others.push(other);
+      }
+    }
+    let submitted: InternalFollowupRun | undefined;
+    let recorded: PersistedUserTurnMessage | undefined;
+    getFollowupTurnTestState().execute.mockImplementationOnce(
+      async ({ followupRun }: { followupRun: InternalFollowupRun }) => {
+        submitted = followupRun;
+        recorded = await followupRun.userTurnTranscriptRecorder?.resolveMessage();
+        return { runId: key, outcome: { kind: "rejected", payload: { text: "done" } } };
+      },
+    );
+    let failure: unknown;
+    scheduleFollowupDrain(key, async (queued) => {
+      try {
+        await executeQueuedFollowupTurnForTest(queued, { runId: key, admit: true });
+      } catch (error) {
+        failure = error;
+      }
+    });
+    await Promise.all(
+      [source, ...others].map(
+        (item) => expectDefined(item.controllerInput, "queued input").settlement.promise,
+      ),
+    );
+    expect(failure).toBeUndefined();
+    expect(getFollowupTurnTestState().execute).toHaveBeenCalledOnce();
+    const followupRun = expectDefined(submitted, "submitted queued media");
+    expect(followupRun.images).toEqual(
+      mode === "collect"
+        ? [
+            { type: "image", data: "ZGlyZWN0", mimeType: "image/png" },
+            { type: "image", data: "dmFsaWQ=", mimeType: "image/png" },
+          ]
+        : [],
+    );
+    expect(JSON.stringify({ prompt: followupRun.prompt, media: followupRun.media })).not.toContain(
+      "alice-photo.png",
+    );
+    expect(JSON.stringify(recorded)).not.toContain("alice-photo.png");
+    expect(followupRun.currentInboundContext?.text).toContain("Withdrawn quote");
+    expect(followupRun.currentInboundContext?.text).not.toContain("Quoted caption");
+    if (mode === "collect") {
+      expect(recorded).toHaveProperty("__openclaw.media", [
+        expect.objectContaining({ path: "/tmp/direct.png" }),
+        expect.objectContaining({ path: "/tmp/valid-quote.png" }),
+      ]);
+      expect(followupRun.mediaImageLayout?.slots).toEqual([
+        { kind: "inline", factIndex: 0 },
+        { kind: "inline", factIndex: 1 },
+      ]);
+    }
+  });
 
   it("projects partially hydrated current images into the runner and transcript layout", async () => {
     const media = () => [

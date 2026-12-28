@@ -7,7 +7,6 @@ import { MEDIA_ONLY_USER_TEXT } from "../../sessions/user-turn-media.js";
 import { buildInboundMediaNoteProjection } from "../media-note.js";
 import type { MsgContext } from "../templating.js";
 import { normalizeInboundTextNewlines } from "./inbound-text.js";
-import { consumePendingGroupHistory } from "./queue/ambient-context.js";
 import {
   isFollowupRunAborted,
   resolveFollowupAbortSignal,
@@ -182,12 +181,19 @@ export function bindQueuedQuotedMediaRefresh(
   };
   const persistedLayout = params.input.mediaImageLayout;
   source.refreshQueuedMessage = async (prompt) => {
-    const edit = await refresh?.(prompt);
+    const snapshot = target.snapshot?.();
+    const omittedMediaIndexes =
+      snapshot?.body === null
+        ? new Set(
+            params.media.flatMap((fact, index) =>
+              fact.source === "quote" && fact.messageId === snapshot.messageId ? [index] : [],
+            ),
+          )
+        : undefined;
+    const edit = await refresh?.(prompt, omittedMediaIndexes);
     if (recorder.hasPersisted() || recorder.getPendingInputMessage?.()) {
       return edit;
     }
-    const snapshot = target.snapshot?.();
-    source.currentInboundContext = consumePendingGroupHistory(source);
     let attachments = edit?.attachments;
     let nextPrompt = edit?.prompt ?? source.prompt;
     let transcriptPrompt = edit?.transcriptPrompt ?? source.transcriptPrompt ?? source.prompt;

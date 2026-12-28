@@ -19,7 +19,7 @@ import { createReplyOperation, type ReplyOperation } from "../../sessions/sessio
 import { releaseSessionControllerClaim } from "../../sessions/session-controller.mailbox.js";
 import * as configuredOwners from "../../state/user-channel-identity-operations.js";
 import { bindCommandOwnerAuthority, getCommandOwnerAuthority } from "../command-owner-authority.js";
-import type { FollowupRun } from "./queue/types.js";
+import type { FollowupRun, InternalFollowupRun } from "./queue/types.js";
 import { createPreparationRun } from "./reply-agent-turn-preparation.test-support.js";
 import type { ScheduledSessionAutomation } from "./session-event-contract.js";
 
@@ -493,16 +493,28 @@ it("uses admission-time session generation, model lock, policy, and goal context
   });
   const { start } = sessionFixture(makeEntry(), entry);
   const onQueuedFollowupAdmitted = vi.fn(async () => {});
-  const queued = createRun({
+  const queued: InternalFollowupRun = createRun({
     currentInboundContext: { text: "stale goal" },
     originatingChatType: "group",
   });
+  queued.controllerClaim = { sources: [queued] } as never;
+  queued.refreshQueuedMessage = async (prompt) => ({
+    prompt,
+    transcriptPrompt: prompt,
+    message: { role: "user", content: prompt, timestamp: 1 },
+  });
+  let goalAtRunStart: string | undefined;
   state.loadEntry.mockReturnValue(entry);
   state.sendPolicy = "deny";
   state.refreshGoal.mockReturnValue({ text: "fresh goal" });
   const turn = await start(
     { storePath: "/tmp/sessions.json", opts: { onQueuedFollowupAdmitted } },
     queued,
+    {
+      signalRunStart: async (started) => {
+        goalAtRunStart = started?.queued.currentInboundContext?.text;
+      },
+    },
   );
   expect(turn.queued.run).toMatchObject({
     sessionId: "admitted-session",
@@ -510,6 +522,7 @@ it("uses admission-time session generation, model lock, policy, and goal context
     modelSelectionLocked: true,
     hasAutoFallbackProvenance: true,
   });
+  expect(goalAtRunStart).toBe("fresh goal");
   expect(turn.queued.currentInboundContext).toEqual({ text: "fresh goal" });
   expect(turn.sendPolicy).toBe("deny");
   expect(turn.session.current()).toBe(entry);
