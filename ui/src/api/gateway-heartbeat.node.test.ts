@@ -271,7 +271,8 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     ["idle", 30, 0, 33_000],
     ["idle", 30, 8_000, 32_999],
     ["chat.send", 30, 0, 20_000],
-    [subscribeMethod, 30, 0, 20_000],
+    ["unflagged", 30, 0, 20_000],
+    [subscribeMethod, 30, 0, 33_000],
     ["sessions.list", 2_400, 0, 20_000],
     ["chat.send", 2_400, 0, 33_000],
     [subscribeMethod, 2_400, 0, 33_000],
@@ -283,7 +284,7 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
   ] as const)(
     "replaces a blackholed %s socket (hello %i ms, ping %i ms) at %i ms [case %#]",
     async (scenario, delay, pingMs, deadline, early?: "abort" | "timeout" | "timeout12") => {
-      const method = scenario === "plain" ? subscribeMethod : scenario;
+      const method = scenario === "plain" || scenario === "unflagged" ? subscribeMethod : scenario;
       const onRequestTiming = vi.fn();
       const client = createClient({ ...webchat, onRequestTiming });
       const ws = await openChat(client, delay, pingMs);
@@ -291,7 +292,7 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
       await vi.advanceTimersByTimeAsync(pingMs ? 1 : 0);
       const send = method === "chat.send";
       const initialHistoryResponseWindow = scenario === subscribeMethod;
-      const scope = { key: "main", ...(initialHistoryResponseWindow ? openingHistory : {}) };
+      const scope = { key: "main", ...(scenario === "plain" ? {} : openingHistory) };
       const params = send ? { idempotencyKey: "one-tap" } : method === subscribeMethod ? scope : {};
       const timeoutMs = early === "timeout12" ? 12_000 : early ? 3_000 : send ? 300_000 : 30_000;
       const abort = early === "abort" ? new AbortController() : undefined;
