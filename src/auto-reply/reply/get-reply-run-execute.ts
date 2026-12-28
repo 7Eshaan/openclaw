@@ -74,7 +74,10 @@ import {
   type ProviderNoticeOptions,
 } from "./provider-failure-payload.js";
 import { bindQueuedGroupHistory, type InternalFollowupRun } from "./queue/types.js";
-import { bindQueuedMessageRefresh } from "./queued-message-refresh.js";
+import {
+  bindQueuedMessageRefresh,
+  bindQueuedQuotedMediaRefresh,
+} from "./queued-message-refresh.js";
 import { replyCallbackCustody } from "./reply-callback-custody.js";
 import { recordReplyPreparationFailure } from "./reply-operation-run-state.js";
 import { readReplySourceInput } from "./reply-source-binding.js";
@@ -405,6 +408,9 @@ export async function executePreparedReplyRun(
     (userTurnInput
       ? createUserTurnTranscriptRecorder({
           input: userTurnInput,
+          resolveInput: userTurnMediaForPersistence.some((fact) => fact.source === "quote")
+            ? () => userTurnInput
+            : undefined,
           inputAlreadyAccepted: true,
           trackInputCompletion: opts?.internalEventExecution ? true : undefined,
           reclaimCancelledSourceTurn:
@@ -764,6 +770,13 @@ export async function executePreparedReplyRun(
   }
   if (!groupTurn || groupTurn.round === 1) {
     bindQueuedGroupHistory(followupRun, state.promptBodies.pendingGroupHistory);
+  }
+  if (userTurnInput && !opts?.userTurnTranscriptRecorder) {
+    bindQueuedQuotedMediaRefresh(followupRun, {
+      input: userTurnInput,
+      media: userTurnMediaForPersistence,
+      mediaNote: state.promptBodies.mediaNote,
+    });
   }
   const sourceReplyDeliveryRuntimeOptions = opts as SourceReplyDeliveryRuntimeOptions | undefined;
   if (!inputProvenance || inputProvenance.kind === "external_user") {

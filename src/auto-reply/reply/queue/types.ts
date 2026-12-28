@@ -92,10 +92,16 @@ export function bindQueuedGroupHistory(
 }
 
 export type QueuedSteeringContext = SteeringInboundContext & {
-  refreshQueuedMessage?: (
-    prompt: string,
-  ) => Promise<
-    { prompt: string; transcriptPrompt: string; message: PersistedUserTurnMessage } | undefined
+  refreshQueuedMessage?: (prompt: string) => Promise<
+    | {
+        prompt: string;
+        transcriptPrompt: string;
+        message: PersistedUserTurnMessage;
+        attachments?: Pick<FollowupRun, "images" | "imageOrder" | "media"> & {
+          mediaImageLayout?: MediaImageLayout;
+        };
+      }
+    | undefined
   >;
 };
 

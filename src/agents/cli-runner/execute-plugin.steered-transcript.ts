@@ -65,15 +65,16 @@ export function createSteeredCliMessageInjection(params: {
         : undefined;
       const text = edit?.prompt ?? originalText;
       const message = edit?.message ?? (await recorder?.resolveMessage());
-      const images = hasPromptImageInput(options)
+      const mediaOptions = edit?.attachments ?? options;
+      const images = hasPromptImageInput(mediaOptions)
         ? await loadCliPromptImages({
             prompt: text,
             workspaceDir: params.context.params.workspaceDir,
             agentId: params.context.params.agentId,
             config: params.context.params.config,
-            images: options?.images,
-            imageOrder: options?.imageOrder,
-            media: options?.media,
+            images: mediaOptions?.images,
+            imageOrder: mediaOptions?.imageOrder,
+            media: mediaOptions?.media,
             userTurnTranscriptRecorder: recorder,
           })
         : [];

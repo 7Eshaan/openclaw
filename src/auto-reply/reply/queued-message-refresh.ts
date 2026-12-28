@@ -1,12 +1,18 @@
 import { formatMediaUnderstandingBody } from "../../../packages/media-understanding-common/src/format.js";
 import { racePromiseWithAbortSignal } from "../../infra/abort-signal.js";
+import type { ImageContent } from "../../llm/types.js";
+import type { MediaFact } from "../../media/media-facts.js";
+import type { UserTurnInput } from "../../sessions/user-turn-input.types.js";
 import { MEDIA_ONLY_USER_TEXT } from "../../sessions/user-turn-media.js";
+import { buildInboundMediaNoteProjection } from "../media-note.js";
 import type { MsgContext } from "../templating.js";
 import { normalizeInboundTextNewlines } from "./inbound-text.js";
+import { consumePendingGroupHistory } from "./queue/ambient-context.js";
 import {
   isFollowupRunAborted,
   resolveFollowupAbortSignal,
   type FollowupRun,
+  type InternalFollowupRun,
 } from "./queue/types.js";
 
 export function bindQueuedMessageRefresh(
@@ -103,6 +109,126 @@ export function bindQueuedMessageRefresh(
           );
         }
       },
+    };
+  };
+}
+
+function omitQuotedMedia(
+  media: readonly MediaFact[],
+  layout: UserTurnInput["mediaImageLayout"],
+  images: readonly ImageContent[],
+  messageId: string,
+) {
+  const kept = new Map<number, number>();
+  const remaining = media.filter((fact, index) => {
+    if (fact.source === "quote" && fact.messageId === messageId) {
+      return false;
+    }
+    kept.set(index, kept.size);
+    return true;
+  });
+  let inlineIndex = 0;
+  const retainedImages: ImageContent[] = [];
+  const slots = layout?.slots.flatMap((slot) => {
+    const image = slot.kind === "inline" ? images[inlineIndex++] : undefined;
+    if (slot.factIndex !== undefined && !kept.has(slot.factIndex)) {
+      return [];
+    }
+    if (image) {
+      retainedImages.push(image);
+    }
+    return [
+      {
+        kind: slot.kind,
+        ...(slot.factIndex === undefined ? {} : { factIndex: kept.get(slot.factIndex)! }),
+      },
+    ];
+  });
+  retainedImages.push(...images.slice(inlineIndex));
+  const suppressedFactIndexes = layout?.suppressedFactIndexes?.flatMap((index) => {
+    const next = kept.get(index);
+    return next === undefined ? [] : [next];
+  });
+  return {
+    media: remaining,
+    images: retainedImages,
+    imageOrder: slots?.map((slot) => slot.kind),
+    mediaImageLayout: slots
+      ? { slots, ...(suppressedFactIndexes?.length ? { suppressedFactIndexes } : {}) }
+      : undefined,
+  };
+}
+
+export function bindQueuedQuotedMediaRefresh(
+  source: InternalFollowupRun,
+  params: {
+    input: UserTurnInput;
+    media: readonly MediaFact[];
+    mediaNote: { text?: string; media: readonly MediaFact[] };
+  },
+): void {
+  const recorder = source.userTurnTranscriptRecorder;
+  const target = source.pendingGroupHistory?.replyTarget;
+  if (!recorder || !target?.snapshot || !params.media.some((fact) => fact.source === "quote")) {
+    return;
+  }
+  const refresh = source.refreshQueuedMessage;
+  const runtime = {
+    media: source.media ?? [],
+    images: source.images ?? [],
+    layout: source.mediaImageLayout ?? {
+      slots: source.imageOrder?.map((kind) => ({ kind })) ?? [],
+    },
+  };
+  const persistedLayout = params.input.mediaImageLayout;
+  source.refreshQueuedMessage = async (prompt) => {
+    const edit = await refresh?.(prompt);
+    if (recorder.hasPersisted() || recorder.getPendingInputMessage?.()) {
+      return edit;
+    }
+    const snapshot = target.snapshot?.();
+    source.currentInboundContext = consumePendingGroupHistory(source);
+    let attachments = edit?.attachments;
+    let nextPrompt = edit?.prompt ?? source.prompt;
+    let transcriptPrompt = edit?.transcriptPrompt ?? source.transcriptPrompt ?? source.prompt;
+    if (snapshot?.body === null) {
+      attachments = omitQuotedMedia(
+        runtime.media,
+        runtime.layout,
+        runtime.images,
+        snapshot.messageId,
+      );
+      const persisted = omitQuotedMedia(params.media, persistedLayout, [], snapshot.messageId);
+      params.input.media = persisted.media;
+      params.input.mediaImageLayout = persisted.mediaImageLayout;
+      const note = buildInboundMediaNoteProjection({
+        media: params.mediaNote.media.filter(
+          (fact) => fact.source !== "quote" || fact.messageId !== snapshot.messageId,
+        ),
+      }).text;
+      const replaceNote = (text: string) => {
+        const prefix = params.mediaNote.text && params.mediaNote.text + "\n";
+        return prefix && text.startsWith(prefix)
+          ? [note, text.slice(prefix.length)].filter(Boolean).join("\n")
+          : text;
+      };
+      nextPrompt = replaceNote(nextPrompt);
+      transcriptPrompt = replaceNote(transcriptPrompt);
+      const text = recorder.message?.content;
+      recorder.replaceTextBeforePersistence?.(
+        typeof text === "string" ? text : (params.input.text ?? ""),
+      );
+    }
+    const message = await recorder.resolveMessage();
+    if (!message) {
+      return edit;
+    }
+    Object.assign(source, attachments, { prompt: nextPrompt, transcriptPrompt });
+    return {
+      prompt: nextPrompt,
+      transcriptPrompt,
+      message,
+      attachments,
     };
   };
 }

@@ -367,6 +367,9 @@ export function createWhatsAppMessageDeliveryCoordinator(options: WhatsAppMessag
             type: enriched.mediaType,
             fileName: enriched.mediaFileName,
             kind: enriched.mediaKind,
+            ...(enriched.mediaSource === "quote"
+              ? { source: enriched.mediaSource, messageId: enriched.replyContext?.id }
+              : {}),
           }
         : undefined;
     const groupMentions = mentionedJids ? { jids: mentionedJids } : undefined;

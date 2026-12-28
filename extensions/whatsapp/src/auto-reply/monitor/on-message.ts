@@ -469,7 +469,7 @@ export function createWebOnMessageHandler(params: {
             ...(senderIdentity.lid && senderIdentity.e164
               ? { senderE164: senderIdentity.e164 }
               : {}),
-            ...(msg.payload.media
+            ...(msg.payload.media && msg.payload.media.source !== "quote"
               ? {
                   media: [
                     {
