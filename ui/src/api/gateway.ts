@@ -175,6 +175,7 @@ type Deadline = (receiving?: boolean) => void;
 type ReplyWatch = WatchTime & { chat?: WatchTime; kind?: "send" | "history"; window?: Deadline };
 type SilenceProbe = {
   idle: boolean;
+  calibrated?: number;
   recovery?: number | "reading";
   started: WatchTime;
   confirmAfterMs: number | null;
@@ -834,6 +835,7 @@ export class GatewayBrowserClient {
           const read = Math.max(INBOUND_SILENCE_PROBE_TIMEOUT_MS, probe.expiresAfterMs);
           probe.recovery = cap > 0 ? Math.min(read, cap) : read;
         } else if (epoch) {
+          probe.calibrated = probe.expiresAfterMs;
           probe.expiresAfterMs = first ? Math.max(1, left) : capMs;
         } else {
           const normal = Math.min(probe.expiresAfterMs, 35_000 - WAKE_REPLY_GRACE_MS - silence);
@@ -1178,9 +1180,6 @@ export class GatewayBrowserClient {
             const send = isRecord(params) && params.sessionKey;
             const kind = !this.hello || window ? "history" : send ? "send" : undefined;
             const granted = kind || this.extendedChatWait;
-            if (this.extendedChatWait) {
-              this.#silentSendAt.chatSent &&= this.#chatGrant(this.#silentSendAt.chatSent)?.chat;
-            }
             const held =
               this.#lastInboundActivityAt.pipeline?.chat ??
               (probe?.recovery
@@ -1190,6 +1189,8 @@ export class GatewayBrowserClient {
             if (!held && probe && !probe.abort.signal.aborted && !this.#silentSendAt.chatSent) {
               const cap = elapsedMs(probe.started, now) + CHAT_WAIT_MS;
               probe.expiresAfterMs = granted ? cap : Math.min(probe.expiresAfterMs, cap);
+            } else if (probe?.calibrated && !this.#chatGrant()) {
+              probe.expiresAfterMs = Math.max(probe.expiresAfterMs, probe.calibrated);
             }
             const at = (this.#silentSendAt.chatSent ??= held || { ...now });
             Object.assign(now, { chat: granted ? at : undefined, kind, window });

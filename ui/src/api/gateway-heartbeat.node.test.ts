@@ -88,10 +88,9 @@ function startChat(client: GatewayBrowserClient, method: string) {
 }
 
 describe("GatewayBrowserClient heartbeat recovery", () => {
-  const openings = ["established", "queued", "pipelined"];
   const wakes = ["before", "before-dial", "zero", "early", "before-sleep-dial", "sleep"];
   it.each([
-    ...openings.flatMap((mode) => ["fast", "slow", "ping"].map((link) => [mode, link])),
+    ...["open", "queued", "pipelined"].flatMap((m) => ["fast", "slow", "ping"].map((p) => [m, p])),
     ...["cursor", "adopted", "adopted-pong", "adopted-mixed", "mixed"].map((m) => [m, "slow"]),
     ...wakes.map((mode) => [`wake-${mode}`, "slow"]),
     ...["ping", "wake-before", "wake-zero", "wake-early"].map((mode) => [mode, "send"]),
