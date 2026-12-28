@@ -24,6 +24,7 @@ import { conversationIdentityFromMsgContext } from "../../config/sessions/conver
 import { resolveGroupSessionKey } from "../../config/sessions/group.js";
 import { getGatewayLocalUserIngress } from "../../gateway/local-user-ingress.js";
 import { resolveReportedTimeZone } from "../../infra/format-time/format-datetime.js";
+import { isImageMediaFact } from "../../media/media-facts.js";
 import { isSubagentSessionKey } from "../../routing/session-key.js";
 import { readDirectChannelInputProvenance } from "../../sessions/channel-input-origin.js";
 import {
@@ -51,6 +52,7 @@ import type { OriginatingChannelType } from "../templating.js";
 import { resolveReplyScheduledToolPolicy } from "./agent-runner-run-params.js";
 import { resolveCurrentTurnImages } from "./current-turn-images.js";
 import { resolveEffectiveReplyRoute } from "./effective-reply-route.js";
+import { hasLinkCandidate } from "./get-reply-preprocessing.js";
 import type { PreparedReplyRunAdmission } from "./get-reply-run-admission.js";
 import {
   buildPersistedMediaImageLayout,
@@ -66,6 +68,7 @@ import {
   logReplyCronOwnerWithoutAuthority,
 } from "./get-reply-run.cron-requester.js";
 import { hasInboundAudio } from "./inbound-media.js";
+import { normalizeInboundTextNewlines } from "./inbound-text.js";
 import { normalizeMessageTimestampMs } from "./message-timestamp.js";
 import { resolveOriginMessageProvider } from "./origin-routing.js";
 import {
@@ -413,30 +416,9 @@ export async function executePreparedReplyRun(
                 recoverMedia: async () => {
                   const withheld = opts.recoverWithheldMedia?.() ?? [];
                   const rawContext = { ...ctx, media: [...withheld, ...ctxMediaForPersistence] };
-                  await (
-                    await import("./stage-reply-media.js")
-                  ).stageReplyMedia({
-                    run: opts,
-                    sourceInput: readReplySourceInput(opts),
-                    ctx: rawContext,
-                    sessionCtx: { ...sessionCtx, media: rawContext.media },
-                    cfg,
-                    agentId,
-                    sessionKey: sessionKey ?? preparedSessionState.sessionId,
-                    workspaceDir,
-                    sessionEntry: preparedSessionState.sessionEntry,
-                    skillFilter: opts.skillFilter,
-                    skillOverrides: opts.skillOverrides,
-                    abortSignal: opts.abortSignal,
-                    awaitSessionDiffBaseline: opts.awaitSessionDiffBaseline,
-                  });
-                  const rawImages = await resolveCurrentTurnImages({
-                    ctx: rawContext,
-                    cfg,
-                    images: opts.images,
-                    imageOrder: opts.imageOrder,
-                    extractedFileImages: opts.extractedFileImages,
-                  });
+                  const imageIndexes = withheld.flatMap((fact, index) =>
+                    isImageMediaFact(fact) && fact.hydrationSuppressed !== true ? [index] : [],
+                  );
                   const media = [...rawContext.media, ...(opts.media ?? [])];
                   return {
                     media,
@@ -444,10 +426,25 @@ export async function executePreparedReplyRun(
                       ctx: rawContext,
                       media,
                       ctxMediaCount: rawContext.media.length,
-                      imageOrder: rawImages.imageOrder,
-                      imageSourceIndexes: rawImages.imageSourceIndexes,
+                      imageOrder: [
+                        ...imageIndexes.map(() => "inline" as const),
+                        ...(currentTurnImages.imageOrder ?? []),
+                      ],
+                      imageSourceIndexes: [
+                        ...imageIndexes,
+                        ...(currentTurnImages.imageSourceIndexes ?? []).map((index) =>
+                          index === undefined ? undefined : index + withheld.length,
+                        ),
+                      ],
                     }),
                     omittedFactIndexes: withheld.map((_fact, index) => index),
+                    preparedLinks:
+                      sessionCtx.LinkUnderstanding?.map(normalizeInboundTextNewlines) ??
+                      (hasLinkCandidate({
+                        agentText: ctx.agentText ?? ctx.BodyForAgent ?? ctx.Body,
+                      })
+                        ? []
+                        : undefined),
                   };
                 },
               }

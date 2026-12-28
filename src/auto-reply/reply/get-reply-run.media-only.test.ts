@@ -828,8 +828,55 @@ describe("runPreparedReply media-only handling", () => {
     it.each([
       { name: "host image" },
       { name: "workspace image", workspaceOnly: true },
+      { name: "workspace byte conflict", workspaceOnly: true, changedBytes: true, conflict: true },
       { name: "described host image", described: true, repeatFailure: true },
       { name: "described workspace image", described: true, workspaceOnly: true },
+      {
+        name: "multiline description without link",
+        described: true,
+        detail: "First paragraph\n\nSecond paragraph",
+      },
+      {
+        name: "prepared page omitted",
+        described: true,
+        page: "Original page",
+        currentPage: null,
+        conflict: true,
+      },
+      {
+        name: "described image with prepared page",
+        described: true,
+        page: "Prepared page excerpt.\nSecond line.",
+      },
+      {
+        name: "changed prepared page",
+        described: true,
+        page: "Original page",
+        currentPage: "Changed page",
+        conflict: true,
+      },
+      {
+        name: "changed page shortened to suffix",
+        described: true,
+        page: "Prefix\n\nSuffix",
+        currentPage: "Suffix",
+        conflict: true,
+      },
+      {
+        name: "changed page consumes description paragraph",
+        described: true,
+        detail: "First paragraph\n\nSecond paragraph",
+        page: "Original page",
+        currentPage: "Second paragraph\n\nOriginal page",
+        conflict: true,
+      },
+      {
+        name: "page with authored description delimiter",
+        described: true,
+        page: "Original page",
+        raw: "Describe https://example.test/page\nDescription:\nAuthored detail",
+        conflict: true,
+      },
       {
         name: "authored inline lookalikes",
         described: true,
@@ -875,18 +922,27 @@ describe("runPreparedReply media-only handling", () => {
         workspaceOnly = false,
         described = false,
         repeatFailure = false,
-        raw = "Describe this photo",
+        page,
+        currentPage = page,
+        raw = page === undefined
+          ? "Describe this photo"
+          : "Describe this photo and https://example.test/page",
         visible: visibleText = raw,
         detail = "A cobalt checkerboard crosses one amber stripe.",
         conflict = false,
         hookChanged = false,
         hydrationSuppressed = false,
+        changedBytes = false,
       }) => {
         const path = await import("node:path");
+        const fs = await import("node:fs/promises");
+        const { listDirectoryTreeStrict } = await import("../../infra/directory-walk.js");
         const { saveMediaBuffer } = await import("../../media/store.js");
         const staging = await import("./stage-reply-media.js");
         const { applyMediaUnderstanding } = await import("../../media-understanding/apply.js");
         const runner = await import("../../media-understanding/runner.js");
+        const { applyLinkUnderstanding } = await import("../../link-understanding/apply.js");
+        const fetchGuard = await import("../../infra/net/fetch-guard.js");
         const harness = await import("../../agents/harness/hook-helpers.js");
         const { settleUserTurnPendingInput } =
           await import("../../sessions/user-turn-transcript-processing.js");
@@ -898,7 +954,25 @@ describe("runPreparedReply media-only handling", () => {
         const scope = replay.scope();
         vi.mocked(resolveSessionStorePathCore).mockReturnValue(scope.storePath);
         const workspaceDir = path.resolve(replay.fixture.sessionsDir(), "../../../workspace");
-        const cfg = { session: { store: scope.storePath }, tools: { fs: { workspaceOnly } } };
+        const cfg = {
+          session: { store: scope.storePath },
+          tools: {
+            fs: { workspaceOnly },
+            links: { models: [{ command: "curl", args: ["{{LinkUrl}}"] }] },
+          },
+        };
+        await fs.mkdir(workspaceDir, { recursive: true });
+        const workspaceFiles = async () =>
+          Promise.all(
+            (await listDirectoryTreeStrict(workspaceDir)).map(async ({ relativePath, dirent }) => [
+              relativePath,
+              dirent.isFile()
+                ? (await fs.readFile(path.join(workspaceDir, relativePath))).toString("hex")
+                : "directory",
+            ]),
+          );
+        const preparedBody = (text: string) =>
+          currentPage == null ? text : `${text}\n\n${currentPage}`;
         const entry = { sessionId: replay.sessionId, updatedAt: 1 };
         loadSessionEntryMock.mockReturnValue(entry);
         setRuntimeConfigSnapshot(cfg);
@@ -913,6 +987,7 @@ describe("runPreparedReply media-only handling", () => {
           caption = raw,
         ): ReplyRunParams["ctx"] => ({
           Body: caption,
+          agentText: caption,
           BodyForAgent: caption,
           RawBody: caption,
           CommandBody: caption,
@@ -932,9 +1007,9 @@ describe("runPreparedReply media-only handling", () => {
           InboundAccessAuthorized: true,
           media,
         });
-        const download = async () => {
+        const download = async (change = false) => {
           const saved = await saveMediaBuffer(
-            bytes,
+            change ? Buffer.concat([bytes, Buffer.from("changed")]) : bytes,
             "image/png",
             "inbound",
             undefined,
@@ -973,6 +1048,14 @@ describe("runPreparedReply media-only handling", () => {
                   ]
                 : [],
           }));
+        let fetchedPage: string | null | undefined = page;
+        const fetch = vi
+          .spyOn(fetchGuard, "fetchWithSsrFGuard")
+          .mockImplementation(async ({ url }) => ({
+            response: new Response(fetchedPage),
+            finalUrl: url,
+            release: async () => {},
+          }));
         vi.mocked(resolveAgentTurnAttachments).mockResolvedValue({
           attachments: [{ data: bytes.toString("base64"), mediaType: "image/png" }],
           attachmentIndexes: [0],
@@ -996,6 +1079,11 @@ describe("runPreparedReply media-only handling", () => {
           recoverWithheldMedia?: NonNullable<InternalGetReplyOptions["recoverWithheldMedia"]>,
         ) => {
           const outcome: Outcome = {};
+          if (currentPage !== undefined && !ctx.LinkUnderstanding?.length) {
+            fetchedPage = currentPage;
+            await applyLinkUnderstanding({ ctx, cfg });
+            expect(ctx.LinkUnderstanding).toEqual(currentPage === null ? undefined : [currentPage]);
+          }
           vi.mocked(runReplyAgent).mockImplementationOnce(async ({ followupRun }) => {
             const recorder = followupRun.userTurnTranscriptRecorder;
             try {
@@ -1058,6 +1146,10 @@ describe("runPreparedReply media-only handling", () => {
           if (described) {
             await applyMediaUnderstanding({ ctx: original, cfg });
           }
+          if (page !== undefined) {
+            await applyLinkUnderstanding({ ctx: original, cfg });
+            expect(original.LinkUnderstanding).toEqual([page]);
+          }
           await staging.stageReplyMedia({
             run: undefined,
             ctx: original,
@@ -1081,7 +1173,7 @@ describe("runPreparedReply media-only handling", () => {
             expect(first.saved?.content).toBe(
               hookChanged
                 ? "HOOK_APPROVED_TEXT"
-                : `[Image]\nUser text:\n${raw}\nDescription:\n${detail}`,
+                : `[Image]\nUser text:\n${raw}\nDescription:\n${detail}${page === undefined ? "" : `\n\n${page}`}`,
             );
             expect(first.saved?.["__openclaw"]?.mediaImageLayout).toEqual({
               slots: [],
@@ -1090,17 +1182,21 @@ describe("runPreparedReply media-only handling", () => {
           }
           const understandingCalls = understanding.mock.calls.length;
           const hookCalls = hook.mock.calls.length;
+          const attachmentCalls = vi.mocked(resolveAgentTurnAttachments).mock.calls.length;
+          const originalFiles = await workspaceFiles();
           await closeOpenClawAgentDatabasesAsync();
           closeOpenClawAgentDatabasesForTest();
           expect(replay.storedRow()).toEqual(accepted);
-          const fresh = await download();
+          const fresh = await download(changedBytes);
           const recover = vi.fn(() => [fresh]);
           const visible = context([], "42", visibleText);
           if (repeatFailure) {
             const failed = await prepare(visible, "failed-retry", true, recover);
             expect(failed.error).toBeUndefined();
             expect(String(failed.failure)).toContain("UNIQUE constraint failed");
-            expect(failed.saved?.content).toBe(raw);
+            expect(failed.saved?.content).toBe(preparedBody(raw));
+            expect(await workspaceFiles()).toEqual(originalFiles);
+            expect(stage).toHaveBeenCalledOnce();
             expect(failed.saved).not.toHaveProperty("__openclaw.media");
             expect(replay.storedRow()).toMatchObject({
               request_hash: accepted?.request_hash,
@@ -1118,6 +1214,9 @@ describe("runPreparedReply media-only handling", () => {
           if (conflict) {
             expect(String(restored.error)).toContain("Pending input idempotency key conflicts");
             expect(replay.storedRow()).toEqual(accepted);
+            expect(await workspaceFiles()).toEqual(originalFiles);
+            expect(stage).toHaveBeenCalledOnce();
+            expect(resolveAgentTurnAttachments).toHaveBeenCalledTimes(attachmentCalls);
             const freshHidden = await prepare(
               context([], "new-question"),
               "fresh-hidden",
@@ -1125,15 +1224,20 @@ describe("runPreparedReply media-only handling", () => {
               recover,
             );
             expect(freshHidden.error).toBeUndefined();
-            expect(freshHidden.saved?.content).toBe(raw);
+            expect(freshHidden.saved?.content).toBe(preparedBody(raw));
             expect(freshHidden.saved).not.toHaveProperty("__openclaw.media");
             expect(recover).toHaveBeenCalledTimes(repeatFailure ? 2 : 1);
+            expect(await workspaceFiles()).toEqual(originalFiles);
+            expect(stage).toHaveBeenCalledOnce();
             return;
           }
           expect(restored.error).toBeUndefined();
           expect(restored.staged).toBe(true);
           expect(restored.appended).toBe(true);
-          expect(restored.saved?.content).toBe(raw);
+          expect(restored.saved?.content).toBe(preparedBody(raw));
+          expect(await workspaceFiles()).toEqual(originalFiles);
+          expect(stage).toHaveBeenCalledOnce();
+          expect(resolveAgentTurnAttachments).toHaveBeenCalledTimes(attachmentCalls);
           expect(restored.saved).not.toHaveProperty("__openclaw.media");
           expect(restored.saved).not.toHaveProperty("__openclaw.mediaImageLayout");
           expect(restored.images ?? []).toEqual([]);
@@ -1146,13 +1250,6 @@ describe("runPreparedReply media-only handling", () => {
           expect(visible.media).toEqual([]);
           expect(recover).toHaveBeenCalledTimes(repeatFailure ? 2 : 1);
           const stagedCalls = stage.mock.calls.length;
-          if (workspaceOnly) {
-            expect(stagedCalls).toBe(repeatFailure ? 3 : 2);
-            const staged = stage.mock.calls[1]?.[0].ctx.media?.[0];
-            expect(staged?.workspaceDir).toBe(workspaceDir);
-            expect(staged?.path).not.toBe(original.media?.[0]?.path);
-            expect(staged?.path).not.toBe(fresh.path);
-          }
           await closeOpenClawAgentDatabasesAsync();
           closeOpenClawAgentDatabasesForTest();
           const duplicate = await prepare(context([]), "workspace-duplicate", false, recover);
@@ -1169,13 +1266,15 @@ describe("runPreparedReply media-only handling", () => {
           expect(freshHidden.error).toBeUndefined();
           expect(freshHidden.appended).toBe(true);
           expect(freshHidden.saved).not.toHaveProperty("__openclaw.media");
-          expect(freshHidden.saved?.content).toBe(raw);
+          expect(freshHidden.saved?.content).toBe(preparedBody(raw));
           expect(understanding).toHaveBeenCalledTimes(understandingCalls);
           expect(hook).toHaveBeenCalledTimes(hookCalls + 2);
           expect(stage).toHaveBeenCalledTimes(stagedCalls);
+          expect(await workspaceFiles()).toEqual(originalFiles);
           expect(recover).toHaveBeenCalledTimes(repeatFailure ? 2 : 1);
         } finally {
           understanding.mockRestore();
+          fetch.mockRestore();
           hook.mockReset();
           if (previousHook) {
             hook.mockImplementation(previousHook);

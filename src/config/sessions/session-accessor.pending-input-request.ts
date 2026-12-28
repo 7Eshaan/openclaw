@@ -7,6 +7,7 @@ import {
   isSingleImageDescriptionBody,
 } from "../../../packages/media-understanding-common/src/format.js";
 import { MAX_PAYLOAD_BYTES } from "../../gateway/payload-limits.js";
+import { readBodyBeforePreparedLinks } from "../../link-understanding/format.js";
 import { isImageMediaFact } from "../../media/media-facts.js";
 import type { PersistedUserTurnMessage } from "../../sessions/user-turn-input.types.js";
 import {
@@ -92,6 +93,7 @@ export function restoreRedeliveredImageDescription(
   message: PersistedUserTurnMessage,
   omittedFactIndexes: readonly number[],
   accepted: PersistedUserTurnMessage,
+  preparedLinks?: readonly string[],
 ):
   | { message: PersistedUserTurnMessage; mediaTextProjection: { source: string; visible: string } }
   | undefined {
@@ -105,8 +107,16 @@ export function restoreRedeliveredImageDescription(
     !isDeepStrictEqual(omittedFactIndexes, [0]) ||
     !isDeepStrictEqual(layout, { slots: [], suppressedFactIndexes: [0] }) ||
     typeof message.content !== "string" ||
-    typeof accepted.content !== "string" ||
-    !isSingleImageDescriptionBody(accepted.content, message.content)
+    typeof accepted.content !== "string"
+  ) {
+    return undefined;
+  }
+  const caption = readBodyBeforePreparedLinks(message.content, preparedLinks ?? []);
+  const imageBody = readBodyBeforePreparedLinks(accepted.content, preparedLinks ?? []);
+  if (
+    caption === undefined ||
+    imageBody === undefined ||
+    !isSingleImageDescriptionBody(imageBody, caption, preparedLinks !== undefined)
   ) {
     return undefined;
   }

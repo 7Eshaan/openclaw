@@ -59,13 +59,19 @@ export async function stageUserTurnPendingInput(
         ...stageOptions,
         ...(recoverMedia
           ? {
-              recoverMedia: async () => {
-                const recovered = await recoverMedia();
+              recoverMedia: async (accepted) => {
+                const recovered = await recoverMedia(accepted);
                 const recoveredFacts = recovered.message["__openclaw"]?.media;
+                const acceptedFacts = accepted["__openclaw"]?.media;
                 const recoveredIdentity = Array.isArray(recoveredFacts)
                   ? await (
                       await import("../media/inbound-media-identity.js")
-                    ).identifyInboundMedia(recoveredFacts, target.cwd)
+                    ).identifyRecoveredInboundMedia(
+                      recoveredFacts,
+                      Array.isArray(acceptedFacts) ? acceptedFacts : [],
+                      recovered.omittedFactIndexes,
+                      target.cwd,
+                    )
                   : undefined;
                 return { ...recovered, sourceMedia: recoveredIdentity };
               },

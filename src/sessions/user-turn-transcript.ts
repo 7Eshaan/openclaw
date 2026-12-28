@@ -656,6 +656,7 @@ export function createUserTurnTranscriptRecorder(
                         requesterOrigin,
                       ),
                       omittedFactIndexes: recovered.omittedFactIndexes,
+                      preparedLinks: recovered.preparedLinks,
                     };
                   },
                 }

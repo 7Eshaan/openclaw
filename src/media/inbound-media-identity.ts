@@ -1,4 +1,5 @@
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { sha256File } from "@openclaw/fs-safe/durability";
 import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
 import { root as fsRoot } from "../infra/fs-safe.js";
@@ -120,4 +121,42 @@ export async function identifyInboundMedia(media: readonly unknown[], cwd?: stri
         ...(hasHostIdentity && hasExistingIdentity ? { legacyIdentities } : {}),
       }
     : undefined;
+}
+
+export async function identifyRecoveredInboundMedia(
+  media: readonly unknown[],
+  accepted: readonly unknown[],
+  omittedFactIndexes: readonly number[],
+  cwd?: string,
+) {
+  const current = await identifyInboundMedia(media, cwd);
+  if (!current || !cwd || media.length !== accepted.length) {
+    return current;
+  }
+  for (const index of omittedFactIndexes) {
+    const prior = asOptionalRecord(accepted[index]);
+    const identity = asOptionalRecord(current.identities[index]);
+    const metadata = asOptionalRecord(identity?.metadata);
+    if (
+      prior?.workspaceDir !== cwd ||
+      !current.locations[index] ||
+      !metadata ||
+      Object.hasOwn(metadata, "workspaceDir")
+    ) {
+      continue;
+    }
+    const previous = await identifyInboundMedia([prior], cwd);
+    const verified = asOptionalRecord(previous?.identities[0]);
+    if (
+      previous?.locations[0]?.workspaceDir === cwd &&
+      identity?.sha256 === verified?.sha256 &&
+      isDeepStrictEqual({ ...metadata, workspaceDir: cwd }, verified?.metadata)
+    ) {
+      current.identities[index] = verified;
+      if (current.legacyIdentities) {
+        current.legacyIdentities[index] = verified;
+      }
+    }
+  }
+  return current;
 }

@@ -2,7 +2,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
-import { identifyInboundMedia } from "./inbound-media-identity.js";
+import { listDirectoryTreeStrict } from "../infra/directory-walk.js";
+import { identifyInboundMedia, identifyRecoveredInboundMedia } from "./inbound-media-identity.js";
 import { ensureStagedInputDirectory, stagedInputDirectory } from "./staged-inputs.js";
 import { getMediaDir } from "./store-path.js";
 
@@ -123,5 +124,40 @@ it.skipIf(process.platform === "win32")(
     await fs.unlink(regular.fact.path);
     await fs.symlink(regular.saved, regular.fact.path);
     expect(await identifyInboundMedia([regular.fact], workspace)).toBeUndefined();
+  },
+);
+
+it.each(["unchanged", "changed bytes", "changed metadata", "missing marker"])(
+  "reuses only verified existing workspace identity without copying: %s",
+  async (condition) => {
+    const previous = await stagedFixture(workspace);
+    const accepted = await identifyInboundMedia([previous.fact], workspace);
+    const fresh = path.join(getMediaDir(), "inbound", "new.jpg");
+    await fs.writeFile(fresh, condition === "changed bytes" ? "abcd" : "jpeg");
+    const incoming = {
+      path: fresh,
+      fileName: condition === "changed metadata" ? "changed.jpg" : "photo.jpg",
+    };
+    if (condition === "missing marker") {
+      await fs.unlink(path.join(workspace, inputDirectory, ".gitignore"));
+    }
+    const before = (await listDirectoryTreeStrict(workspace)).map((entry) => entry.relativePath);
+    const recovered = await identifyRecoveredInboundMedia(
+      [incoming],
+      [previous.fact],
+      [0],
+      workspace,
+    );
+    expect(recovered?.locations).toEqual([{ path: fresh }]);
+    if (condition === "unchanged") {
+      expect(recovered?.identities).toEqual(accepted?.identities);
+    } else {
+      expect(recovered?.identities).not.toEqual(accepted?.identities);
+      expect(recovered).toEqual(await identifyInboundMedia([incoming], workspace));
+    }
+    expect((await listDirectoryTreeStrict(workspace)).map((entry) => entry.relativePath)).toEqual(
+      before,
+    );
+    expect(await fs.readFile(previous.fact.path, "utf8")).toBe("jpeg");
   },
 );

@@ -122,6 +122,7 @@ export type CreateUserTurnTranscriptRecorderParams = {
   recoverMedia?: () => Promise<
     Pick<UserTurnInput, "media" | "mediaImageLayout"> & {
       omittedFactIndexes: readonly number[];
+      preparedLinks?: readonly string[];
     }
   >;
   target: UserTurnTranscriptTargetResolver;

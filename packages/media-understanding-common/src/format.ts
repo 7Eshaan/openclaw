@@ -107,14 +107,19 @@ function formatMediaUnderstandingSection(
   return `[${section.title}${suffix}]\n${userSection}${section.label}:\n${text}`;
 }
 
-export function isSingleImageDescriptionBody(body: string, userText: string): boolean {
+export function isSingleImageDescriptionBody(
+  body: string,
+  userText: string,
+  singleParagraph = false,
+): boolean {
   const prefix = formatMediaUnderstandingSection("image.description", "", userText.trim());
   const delimiter = `\n${sectionByKind["image.description"].label}:\n`;
   return (
     body.trim() === body &&
     body.indexOf(delimiter) === body.lastIndexOf(delimiter) &&
     body.startsWith(prefix) &&
-    body.slice(prefix.length).trim().length > 0
+    body.slice(prefix.length).trim().length > 0 &&
+    (!singleParagraph || !body.slice(prefix.length).includes("\n\n"))
   );
 }
 

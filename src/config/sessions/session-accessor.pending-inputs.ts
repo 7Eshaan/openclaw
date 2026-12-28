@@ -295,9 +295,10 @@ type PendingInputStageOptions = PendingInputRequest & {
   reattachInputId?: string;
   reclaimCancelledSourceTurn?: boolean;
   voiceRedelivery?: VoiceTranscriptRedelivery;
-  recoverMedia?: () => Promise<{
+  recoverMedia?: (accepted: PersistedUserTurnMessage) => Promise<{
     message: PersistedUserTurnMessage;
     omittedFactIndexes: readonly number[];
+    preparedLinks?: readonly string[];
     sourceMedia?: PendingInputStageOptions["sourceMedia"];
   }>;
   sourceMedia?: {
@@ -599,7 +600,8 @@ async function stagePreparedPendingInput(
       requestHash !== cancelledSourceTurn.request_hash &&
       options.recoverMedia
     ) {
-      const recovered = await options.recoverMedia();
+      const accepted = parseSessionPendingInputMessage(cancelledSourceTurn.message_json);
+      const recovered = await options.recoverMedia(accepted);
       await assertCurrent();
       const candidates: {
         message: PersistedUserTurnMessage;
@@ -608,7 +610,8 @@ async function stagePreparedPendingInput(
       const described = restoreRedeliveredImageDescription(
         recovered.message,
         recovered.omittedFactIndexes,
-        parseSessionPendingInputMessage(cancelledSourceTurn.message_json),
+        accepted,
+        recovered.preparedLinks,
       );
       if (described) {
         candidates.push(described);
