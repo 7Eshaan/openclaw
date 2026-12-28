@@ -235,7 +235,6 @@ export class EarlyGateway {
           this.claim?.() === false ||
           (upgraded.approvalReplay !== undefined && !this.retain(upgraded.approvalReplay))
         ) {
-          this.fallback();
           await runtime.releaseGatewaySessionMessageSubscription(upgraded);
           throw new Error("Early Gateway connection retired");
         }
@@ -246,7 +245,6 @@ export class EarlyGateway {
       }
       return subscription;
     } finally {
-      void (this.claim?.() === false && this.fallback());
       this.claim = undefined;
       this.drain();
       await release?.();

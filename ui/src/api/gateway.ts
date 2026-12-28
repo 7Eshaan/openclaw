@@ -86,7 +86,7 @@ const INBOUND_SILENCE_CHECK_INTERVAL_MS = 1_000;
 const UNANSWERED_REQUEST_SILENCE_MS = 5_000;
 const IDLE_CHAT_SILENCE_MS = 18_000;
 const INBOUND_SILENCE_PROBE_TIMEOUT_MS = 10_000;
-const SLOW_CHAT_ROUND_TRIP_MS = 2_000;
+const SLOW_CHAT_RTT_MS = 2_000;
 const CHAT_PROBE_WINDOW_MS = 28_000;
 const CHAT_WAIT_MS = UNANSWERED_REQUEST_SILENCE_MS + CHAT_PROBE_WINDOW_MS;
 const WAKE_REPLY_GRACE_MS = 500;
@@ -428,8 +428,7 @@ export class GatewayBrowserClient {
         }
       },
       onRequestTiming: (timing) => {
-        this.#lastInboundActivityAt.defer ||=
-          timing.ok && timing.durationMs >= SLOW_CHAT_ROUND_TRIP_MS;
+        this.#lastInboundActivityAt.defer ||= timing.ok && timing.durationMs >= SLOW_CHAT_RTT_MS;
         delete this.#awaitingReply.get(timing.id)?.chat;
         this.#replyParts?.retire(timing.id);
         this.#opts.onRequestTiming?.(timing);
@@ -439,7 +438,7 @@ export class GatewayBrowserClient {
         if (phase === "request-sent") {
           this.#connectDispatch.resolve(true);
         } else if (phase === "hello") {
-          this.extendedChatWait = phaseDurationMs >= SLOW_CHAT_ROUND_TRIP_MS;
+          this.extendedChatWait = phaseDurationMs >= SLOW_CHAT_RTT_MS;
         }
       },
       onCallbackError: (label, error) => console.error(`[gateway] ${label} handler error:`, error),
@@ -840,7 +839,8 @@ export class GatewayBrowserClient {
           probe.expiresAfterMs = Math.max(normal, left + INBOUND_SILENCE_CHECK_INTERVAL_MS);
         }
       }
-      probe.confirmAfterMs = Math.min(confirmAfterMs, probe.expiresAfterMs / 2);
+      const slowIdle = idle && this.#lastProbeRoundTripMs >= timeoutMs;
+      probe.confirmAfterMs = Math.min(slowIdle ? 1_000 : confirmAfterMs, probe.expiresAfterMs / 2);
     }
     const hello = this.#connectionHello;
     const read = typeof probe.recovery === "number" ? probe.recovery : probe.expiresAfterMs;
@@ -936,7 +936,7 @@ export class GatewayBrowserClient {
     if (elapsedMs(probe.started, now) <= probe.expiresAfterMs) {
       now.defer = true;
       this.#lastProbeRoundTripMs = elapsedMs(sent, now);
-      this.extendedChatWait = this.#lastProbeRoundTripMs >= SLOW_CHAT_ROUND_TRIP_MS;
+      this.extendedChatWait = this.#lastProbeRoundTripMs >= SLOW_CHAT_RTT_MS;
       void (this.extendedChatWait && this.#awaitingReply.forEach((wait) => wait.window?.(true)));
     }
     queueMicrotask(() => probe.abort.abort());
@@ -1169,7 +1169,8 @@ export class GatewayBrowserClient {
           ((!longOperation && !options?.detachedCommand) || this.#supportsReceipts)
         ) {
           const probe = this.#inboundSilenceProbe;
-          if (openingHistory || (method === "chat.send" && !options?.detachedCommand)) {
+          const chatSend = method === "chat.send" && !options?.detachedCommand;
+          if (this.#replyParts && (openingHistory || chatSend)) {
             const window = options?.historyWindow;
             const send = isRecord(params) && params.sessionKey;
             const kind = !this.hello || window ? "history" : send ? "send" : undefined;
