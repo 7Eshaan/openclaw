@@ -1178,7 +1178,9 @@ export class GatewayBrowserClient {
             const send = isRecord(params) && params.sessionKey;
             const kind = !this.hello || window ? "history" : send ? "send" : undefined;
             const granted = kind || this.extendedChatWait;
-            this.#silentSendAt.chatSent &&= this.#chatGrant(this.#silentSendAt.chatSent)?.chat;
+            if (this.extendedChatWait) {
+              this.#silentSendAt.chatSent &&= this.#chatGrant(this.#silentSendAt.chatSent)?.chat;
+            }
             const held =
               this.#lastInboundActivityAt.pipeline?.chat ??
               (probe?.recovery

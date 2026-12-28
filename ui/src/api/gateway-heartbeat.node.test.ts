@@ -92,8 +92,7 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
   const wakes = ["before", "before-dial", "zero", "early", "before-sleep-dial", "sleep"];
   it.each([
     ...openings.flatMap((mode) => ["fast", "slow", "ping"].map((link) => [mode, link])),
-    ...["cursor-delay", "adopted", "adopted-pong", "adopted-mixed"].map((mode) => [mode, "slow"]),
-    ["mixed", "slow"],
+    ...["cursor", "adopted", "adopted-pong", "adopted-mixed", "mixed"].map((m) => [m, "slow"]),
     ...wakes.map((mode) => [`wake-${mode}`, "slow"]),
     ...["ping", "wake-before", "wake-zero", "wake-early"].map((mode) => [mode, "send"]),
   ])("bounds %s opening (%s)", async (admission, link) => {
@@ -103,7 +102,7 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     const adopted = admission.startsWith("adopted");
     const boot = adopted && new EarlyGateway(options, "main", { limit: 20 }, location.href);
     const client = boot ? boot.client : createClient(options);
-    const late = admission === "cursor-delay";
+    const late = admission === "cursor";
     const cursor = admission === "pipelined" || late;
     const startup = cursor || admission === "queued" ? { beforeHello: true as const } : undefined;
     const send = link === "send";
@@ -217,8 +216,7 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     const earlier = client.request("sessions.list", {}, { timeoutMs: 60_000 }).catch(() => {});
     void (at === -1 && client.checkInboundSilence(true));
     await vi.advanceTimersByTimeAsync(at < 0 ? at + 2 : at);
-    const started = at === -1 ? 1 : at < 5_000 ? 0 : at < 17_000 ? 1 : 2;
-    expect(probes(ws)).toHaveLength(before + started);
+    expect(probes(ws).length - before).toBe(at === -1 ? 1 : at < 5_000 ? 0 : at < 17_000 ? 1 : 2);
     const first = startChat(client, method);
     void (at === -2 && client.checkInboundSilence(true));
     await vi.advanceTimersByTimeAsync(12_000);
