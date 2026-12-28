@@ -413,6 +413,23 @@ export async function executePreparedReplyRun(
                 recoverMedia: async () => {
                   const withheld = opts.recoverWithheldMedia?.() ?? [];
                   const rawContext = { ...ctx, media: [...withheld, ...ctxMediaForPersistence] };
+                  await (
+                    await import("./stage-reply-media.js")
+                  ).stageReplyMedia({
+                    run: opts,
+                    sourceInput: readReplySourceInput(opts),
+                    ctx: rawContext,
+                    sessionCtx: { ...sessionCtx, media: rawContext.media },
+                    cfg,
+                    agentId,
+                    sessionKey: sessionKey ?? preparedSessionState.sessionId,
+                    workspaceDir,
+                    sessionEntry: preparedSessionState.sessionEntry,
+                    skillFilter: opts.skillFilter,
+                    skillOverrides: opts.skillOverrides,
+                    abortSignal: opts.abortSignal,
+                    awaitSessionDiffBaseline: opts.awaitSessionDiffBaseline,
+                  });
                   const rawImages = await resolveCurrentTurnImages({
                     ctx: rawContext,
                     cfg,

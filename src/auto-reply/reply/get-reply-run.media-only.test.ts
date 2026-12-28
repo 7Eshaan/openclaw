@@ -29,6 +29,7 @@ import * as gatewayModule from "../../agents/tools/gateway.js";
 import { clearRuntimeConfigSnapshot, setRuntimeConfigSnapshot } from "../../config/config.js";
 import type { SessionEntry } from "../../config/sessions.js";
 import { resolveSessionStorePathCore } from "../../config/sessions/paths.js";
+import { usePendingInputRedeliveryFixture } from "../../config/sessions/session-accessor.pending-input-redelivery.test-support.js";
 import { replaceSessionEntry } from "../../config/sessions/session-accessor.sqlite-entry.js";
 import type { AgentRuntimeIdentity } from "../../gateway/agent-runtime-identity-token.js";
 import {
@@ -820,6 +821,234 @@ describe("runPreparedReply media-only handling", () => {
     await cleanupPreparedReplyFixtures();
     vi.useRealTimers();
     resetSystemEventsForTest();
+  });
+
+  describe("workspace-only hidden media recovery", () => {
+    const replay = usePendingInputRedeliveryFixture();
+    it.each([false, true])(
+      "recovers withheld media through admitted staging (workspaceOnly=%s)",
+      async (workspaceOnly) => {
+        const path = await import("node:path");
+        const { saveMediaBuffer } = await import("../../media/store.js");
+        const staging = await import("./stage-reply-media.js");
+        const { settleUserTurnPendingInput } =
+          await import("../../sessions/user-turn-transcript-processing.js");
+        const { closeOpenClawAgentDatabasesAsync, closeOpenClawAgentDatabasesForTest } =
+          await import("../../state/openclaw-agent-db.js");
+        const { upsertSessionEntryCore } =
+          await import("../../config/sessions/session-accessor.entry.js");
+        replay.setProvider("whatsapp");
+        const scope = replay.scope();
+        vi.mocked(resolveSessionStorePathCore).mockReturnValue(scope.storePath);
+        const workspaceDir = path.resolve(replay.fixture.sessionsDir(), "../../../workspace");
+        const cfg = { session: { store: scope.storePath }, tools: { fs: { workspaceOnly } } };
+        const entry = { sessionId: replay.sessionId, updatedAt: 1 };
+        loadSessionEntryMock.mockReturnValue(entry);
+        setRuntimeConfigSnapshot(cfg);
+        await upsertSessionEntryCore(scope, entry);
+        const raw = "Describe this photo";
+        const bytes = Buffer.from(
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mP8/x8AAwMCAO+j5S8AAAAASUVORK5CYII=",
+          "base64",
+        );
+        const context = (
+          media: NonNullable<ReplyRunParams["ctx"]["media"]>,
+          id = "42",
+        ): ReplyRunParams["ctx"] => ({
+          Body: raw,
+          BodyForAgent: raw,
+          RawBody: raw,
+          CommandBody: raw,
+          Provider: "whatsapp",
+          Surface: "whatsapp",
+          OriginatingChannel: "whatsapp",
+          OriginatingTo: "123@g.us",
+          From: "123@g.us",
+          ChatId: "123@g.us",
+          ChatType: "group",
+          SessionKey: scope.sessionKey,
+          MessageSid: id,
+          SenderId: "+222",
+          SenderName: "Bob",
+          Timestamp: 1700000000000,
+          WasMentioned: true,
+          InboundAccessAuthorized: true,
+          media,
+        });
+        const download = async () => {
+          const saved = await saveMediaBuffer(
+            bytes,
+            "image/png",
+            "inbound",
+            undefined,
+            "photo.png",
+          );
+          return {
+            path: saved.path,
+            url: saved.path,
+            contentType: "image/png",
+            kind: "image" as const,
+          };
+        };
+        const previousAttachments = vi.mocked(resolveAgentTurnAttachments).getMockImplementation();
+        const previousRun = vi.mocked(runReplyAgent).getMockImplementation();
+        vi.mocked(resolveAgentTurnAttachments).mockResolvedValue({
+          attachments: [{ data: bytes.toString("base64"), mediaType: "image/png" }],
+          attachmentIndexes: [0],
+          recentHistoryImages: [],
+        });
+        type Outcome = {
+          staged?: boolean;
+          saved?: PersistedUserTurnMessage;
+          failure?: unknown;
+          error?: unknown;
+          messageId?: string;
+          appended?: boolean;
+          prompt?: string;
+          images?: FollowupRun["images"];
+          media?: FollowupRun["media"];
+        };
+        const prepare = async (
+          ctx: ReplyRunParams["ctx"],
+          runId: string,
+          fail: boolean,
+          recoverWithheldMedia?: NonNullable<InternalGetReplyOptions["recoverWithheldMedia"]>,
+        ) => {
+          const outcome: Outcome = {};
+          vi.mocked(runReplyAgent).mockImplementationOnce(async ({ followupRun }) => {
+            const recorder = followupRun.userTurnTranscriptRecorder;
+            try {
+              if (!recorder) {
+                throw new Error("missing prepared recorder");
+              }
+              outcome.staged = await recorder.stageApproved?.({ runId, assertCurrent: () => {} });
+              outcome.saved = await recorder.resolveMessage();
+              if (fail) {
+                outcome.failure = await replay.failAppend(recorder);
+              } else {
+                await recorder.validateCommittedReplay?.();
+                const committed = await recorder.persistApproved();
+                outcome.saved = committed?.message;
+                outcome.messageId = committed?.messageId;
+                outcome.appended = committed?.appended;
+              }
+              outcome.images = followupRun.images;
+              outcome.media = followupRun.media;
+              outcome.prompt = followupRun.prompt;
+            } catch (error) {
+              outcome.error = error;
+            } finally {
+              if (recorder) {
+                try {
+                  await settleUserTurnPendingInput(
+                    recorder,
+                    undefined,
+                    outcome.failure ?? outcome.error,
+                  );
+                } catch (error) {
+                  outcome.error ??= error;
+                }
+              }
+            }
+            return undefined;
+          });
+          try {
+            await runPrepared({
+              ctx,
+              sessionCtx: { ...ctx, BodyStripped: raw },
+              cfg,
+              sessionKey: scope.sessionKey,
+              sessionId: replay.sessionId,
+              sessionEntry: entry,
+              sessionStore: { [scope.sessionKey]: entry },
+              storePath: scope.storePath,
+              agentId: "main",
+              workspaceDir,
+              opts: recoverWithheldMedia ? { recoverWithheldMedia } : undefined,
+            });
+          } catch (error) {
+            outcome.error ??= error;
+          }
+          return outcome;
+        };
+        const stage = vi.spyOn(staging, "stageReplyMedia");
+        try {
+          const original = context([await download()]);
+          await staging.stageReplyMedia({
+            run: undefined,
+            ctx: original,
+            sessionCtx: original,
+            cfg,
+            agentId: "main",
+            sessionKey: scope.sessionKey,
+            workspaceDir,
+            sessionEntry: entry,
+          });
+          if (workspaceOnly) {
+            expect(original.media?.[0]?.workspaceDir).toBe(workspaceDir);
+          }
+          const first = await prepare(original, "workspace-original", true);
+          expect(first.error).toBeUndefined();
+          expect(first.staged).toBe(true);
+          expect(String(first.failure)).toContain("UNIQUE constraint failed");
+          const accepted = replay.storedRow();
+          expect(accepted).toMatchObject({ state: "cancelled", consumed_event_id: null });
+          await closeOpenClawAgentDatabasesAsync();
+          closeOpenClawAgentDatabasesForTest();
+          expect(replay.storedRow()).toEqual(accepted);
+          const fresh = await download();
+          const recover = vi.fn(() => [fresh]);
+          const visible = context([]);
+          const restored = await prepare(visible, "workspace-retry", false, recover);
+          expect(restored.error).toBeUndefined();
+          expect(restored.staged).toBe(true);
+          expect(restored.appended).toBe(true);
+          expect(restored.saved?.content).toBe(raw);
+          expect(restored.saved).not.toHaveProperty("__openclaw.media");
+          expect(restored.saved).not.toHaveProperty("__openclaw.mediaImageLayout");
+          expect(restored.images ?? []).toEqual([]);
+          expect(restored.media ?? []).toEqual([]);
+          expect(restored.prompt).not.toContain("[media attached:");
+          expect(visible.media).toEqual([]);
+          expect(recover).toHaveBeenCalledOnce();
+          const stagedCalls = stage.mock.calls.length;
+          if (workspaceOnly) {
+            expect(stagedCalls).toBe(2);
+            const staged = stage.mock.calls[1]?.[0].ctx.media?.[0];
+            expect(staged?.workspaceDir).toBe(workspaceDir);
+            expect(staged?.path).not.toBe(original.media?.[0]?.path);
+            expect(staged?.path).not.toBe(fresh.path);
+          }
+          await closeOpenClawAgentDatabasesAsync();
+          closeOpenClawAgentDatabasesForTest();
+          const duplicate = await prepare(context([]), "workspace-duplicate", false, recover);
+          expect(duplicate.error).toBeUndefined();
+          expect(duplicate.appended).toBe(false);
+          expect(duplicate.messageId).toBe(restored.messageId);
+          const freshHidden = await prepare(
+            context([], "new-question"),
+            "fresh-hidden",
+            false,
+            recover,
+          );
+          expect(freshHidden.error).toBeUndefined();
+          expect(freshHidden.appended).toBe(true);
+          expect(freshHidden.saved).not.toHaveProperty("__openclaw.media");
+          expect(stage).toHaveBeenCalledTimes(stagedCalls);
+          expect(recover).toHaveBeenCalledOnce();
+        } finally {
+          stage.mockRestore();
+          vi.mocked(resolveAgentTurnAttachments).mockReset();
+          if (previousAttachments) {
+            vi.mocked(resolveAgentTurnAttachments).mockImplementation(previousAttachments);
+          }
+          vi.mocked(runReplyAgent).mockReset();
+          if (previousRun) {
+            vi.mocked(runReplyAgent).mockImplementation(previousRun);
+          }
+        }
+      },
+    );
   });
 
   it("passes approved elevated defaults to the runner", async () => {
