@@ -65,8 +65,15 @@ export function usePendingInputRedeliveryFixture() {
     reclaimCancelledSourceTurn = true,
     messageId = "42",
     senderId?: string,
+    options?: Pick<
+      Parameters<typeof createUserTurnTranscriptRecorder>[0],
+      "recoverMedia" | "beforeMessageWrite"
+    > & {
+      mediaImageLayout?: import("../../sessions/user-turn-input.types.js").UserTurnInput["mediaImageLayout"];
+    },
   ) => {
     const recorder = createUserTurnTranscriptRecorder({
+      ...options,
       reclaimCancelledSourceTurn,
       target: () => ({
         ...scope(),
@@ -82,22 +89,28 @@ export function usePendingInputRedeliveryFixture() {
           messageId,
         }),
         media,
+        mediaImageLayout: options?.mediaImageLayout,
       },
     });
     return { recorder, stage: () => recorder.stageApproved!({ runId, assertCurrent: () => {} }) };
+  };
+  const failAppend = async (recorder: ReturnType<typeof createUserTurnTranscriptRecorder>) => {
+    transcriptFault.enable();
+    const failure = await recorder.persistApproved().catch((error: unknown) => error);
+    transcriptFault.disable();
+    expect(String(failure)).toContain("UNIQUE constraint failed");
+    return failure;
   };
   const failFirstAppend = async (
     media?: MediaFact[],
     endCause?: "user-stop",
     reclaim = true,
     text?: string,
+    options?: Parameters<typeof attempt>[6],
   ) => {
-    const original = attempt("ingress-attempt-1", media, text, reclaim);
+    const original = attempt("ingress-attempt-1", media, text, reclaim, "42", undefined, options);
     expect(await original.stage()).toBe(true);
-    transcriptFault.enable();
-    const failure = await original.recorder.persistApproved().catch((error: unknown) => error);
-    transcriptFault.disable();
-    expect(String(failure)).toContain("UNIQUE constraint failed");
+    const failure = await failAppend(original.recorder);
     if (endCause) {
       original.recorder.finishPendingInput!("cancelled", endCause);
       await original.recorder.waitForPendingInputSettlement?.();
@@ -123,6 +136,7 @@ export function usePendingInputRedeliveryFixture() {
     },
     attempt,
     failFirstAppend,
+    failAppend,
     answer,
   };
 }

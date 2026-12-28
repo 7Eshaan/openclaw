@@ -51,3 +51,29 @@ export function readPersistedMediaImageLayout(message: object): MediaImageLayout
     ? { slots, suppressedFactIndexes }
     : undefined;
 }
+
+export function remapMediaImageLayout(
+  layout:
+    | {
+        slots: readonly MediaImageLayout["slots"][number][];
+        suppressedFactIndexes?: readonly number[];
+      }
+    | null
+    | undefined,
+  kept: ReadonlyMap<number, number>,
+): MediaImageLayout | undefined {
+  if (!layout) {
+    return undefined;
+  }
+  const slots = layout.slots.flatMap((slot) => {
+    const factIndex = slot.factIndex === undefined ? undefined : kept.get(slot.factIndex);
+    return slot.factIndex !== undefined && factIndex === undefined
+      ? []
+      : [{ kind: slot.kind, ...(factIndex === undefined ? {} : { factIndex }) }];
+  });
+  const suppressedFactIndexes = layout.suppressedFactIndexes?.flatMap((index) => {
+    const next = kept.get(index);
+    return next === undefined ? [] : [next];
+  });
+  return { slots, ...(suppressedFactIndexes?.length ? { suppressedFactIndexes } : {}) };
+}

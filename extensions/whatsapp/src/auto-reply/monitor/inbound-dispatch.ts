@@ -327,6 +327,9 @@ export async function prepareWhatsAppInboundContext(params: {
     },
   } satisfies BuildChannelInboundEventContextParams;
   return {
+    ...(params.msg.payload.media?.source === "quote" && !params.visibleReplyTo && media.length
+      ? { recoverWithheldMedia: () => media }
+      : {}),
     inbound,
     turnInput: {
       id: eventId,

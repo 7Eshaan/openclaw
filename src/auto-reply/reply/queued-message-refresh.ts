@@ -1,4 +1,5 @@
 import { formatMediaUnderstandingBody } from "../../../packages/media-understanding-common/src/format.js";
+import { remapMediaImageLayout } from "../../agents/embedded-agent-runner/run/prompt-image-metadata.js";
 import { racePromiseWithAbortSignal } from "../../infra/abort-signal.js";
 import type { ImageContent } from "../../llm/types.js";
 import type { MediaFact } from "../../media/media-facts.js";
@@ -132,33 +133,19 @@ function omitQuotedMedia(
   });
   let inlineIndex = 0;
   const retainedImages: ImageContent[] = [];
-  const slots = layout?.slots.flatMap((slot) => {
+  for (const slot of layout?.slots ?? []) {
     const image = slot.kind === "inline" ? images[inlineIndex++] : undefined;
-    if (slot.factIndex !== undefined && !kept.has(slot.factIndex)) {
-      return [];
-    }
-    if (image) {
+    if (image && (slot.factIndex === undefined || kept.has(slot.factIndex))) {
       retainedImages.push(image);
     }
-    return [
-      {
-        kind: slot.kind,
-        ...(slot.factIndex === undefined ? {} : { factIndex: kept.get(slot.factIndex)! }),
-      },
-    ];
-  });
+  }
   retainedImages.push(...images.slice(inlineIndex));
-  const suppressedFactIndexes = layout?.suppressedFactIndexes?.flatMap((index) => {
-    const next = kept.get(index);
-    return next === undefined ? [] : [next];
-  });
+  const mediaImageLayout = remapMediaImageLayout(layout, kept);
   return {
     media: remaining,
     images: retainedImages,
-    imageOrder: slots?.map((slot) => slot.kind),
-    mediaImageLayout: slots
-      ? { slots, ...(suppressedFactIndexes?.length ? { suppressedFactIndexes } : {}) }
-      : undefined,
+    imageOrder: mediaImageLayout?.slots.map((slot) => slot.kind),
+    mediaImageLayout,
   };
 }
 

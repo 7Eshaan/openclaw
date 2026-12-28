@@ -119,6 +119,11 @@ export type CreateUserTurnTranscriptRecorderParams = {
   input?: UserTurnInput;
   message?: PersistedUserTurnMessage;
   resolveInput?: UserTurnInputResolver;
+  recoverMedia?: () => Promise<
+    Pick<UserTurnInput, "media" | "mediaImageLayout"> & {
+      omittedFactIndexes: readonly number[];
+    }
+  >;
   target: UserTurnTranscriptTargetResolver;
   updateMode?: UserTurnTranscriptUpdateMode;
   beforeMessageWrite?: UserTurnBeforeMessageWrite;

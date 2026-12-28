@@ -518,10 +518,10 @@ it("applies the source quote mode to queued WhatsApp answers, never to a separat
 });
 
 describe("accepted WhatsApp input redelivery", () => {
-  const { sessionId, scope, storedRow, setProvider, attempt, failFirstAppend, answer } =
+  const { sessionId, scope, storedRow, setProvider, attempt, failFirstAppend, failAppend } =
     usePendingInputRedeliveryFixture();
 
-  it("reclaims a released WhatsApp quoted photo after failed persistence", async () => {
+  it.each([false, true])("recovers released quote media (hidden=%s)", async (hidden) => {
     setProvider("whatsapp");
     await upsertSessionEntryCore(scope(), { sessionId, updatedAt: 1 });
     const preparePhoto = async (quoted: boolean) => {
@@ -536,11 +536,14 @@ describe("accepted WhatsApp input redelivery", () => {
         "photo.png",
       );
       let media: MediaFact[] | undefined;
+      let recoverWithheldMedia: (() => readonly MediaFact[]) | undefined;
+      let visibleContext = "";
       const backgroundTasks = new Set<Promise<unknown>>();
       const handler = createWebOnMessageHandler({
         cfg: {
           channels: {
             whatsapp: {
+              contextVisibility: hidden ? "allowlist" : "all",
               groupPolicy: "allowlist",
               groupAllowFrom: ["+222"],
               groups: { "123@g.us": { requireMention: true } },
@@ -557,8 +560,10 @@ describe("accepted WhatsApp input redelivery", () => {
         groupMemberNames: new Map(),
         backgroundTasks,
         replyResolver: async () => undefined,
-        dispatchReplyFromConfig: async ({ ctx }) => {
-          media = ctx.media;
+        dispatchReplyFromConfig: async ({ ctx, replyOptions }) => {
+          media = ctx.media ?? [];
+          recoverWithheldMedia = replyOptions?.recoverWithheldMedia;
+          visibleContext = JSON.stringify(ctx);
           return { queuedFinal: false, counts: { final: 0, block: 0, tool: 0 } };
         },
       });
@@ -590,8 +595,20 @@ describe("accepted WhatsApp input redelivery", () => {
         }),
       );
       await Promise.all(backgroundTasks);
-      assert(media?.length === 1);
-      return { media, path: saved.path };
+      assert(media);
+      expect(media).toHaveLength(hidden && quoted ? 0 : 1);
+      if (hidden && quoted) {
+        expect(visibleContext).not.toContain(saved.path);
+      }
+      const visibleMedia = media;
+      const readWithheld = recoverWithheldMedia;
+      const recoverMedia = readWithheld
+        ? vi.fn(async () => ({
+            media: [...readWithheld(), ...visibleMedia],
+            omittedFactIndexes: [0],
+          }))
+        : undefined;
+      return { media, path: saved.path, recoverMedia };
     };
     const original = await preparePhoto(false);
     const receipt = await failFirstAppend(original.media);
@@ -600,14 +617,46 @@ describe("accepted WhatsApp input redelivery", () => {
     closeOpenClawAgentDatabasesForTest();
     await unlink(original.path);
     expect(storedRow()).toEqual(receipt);
-    const fresh = await preparePhoto(true);
-    const redelivery = await answer(fresh.media);
+    let fresh = await preparePhoto(true);
+    let redelivery = attempt("ingress-attempt-2", fresh.media, undefined, true, "42", undefined, {
+      recoverMedia: fresh.recoverMedia,
+    });
+    expect(await redelivery.stage()).toBe(true);
     expect(storedRow()).toEqual({ ...receipt, run_id: "ingress-attempt-2", state: "queued" });
+    if (hidden) {
+      expect(fresh.recoverMedia).toHaveBeenCalledOnce();
+      expect(await redelivery.recorder.resolveMessage()).not.toHaveProperty("__openclaw.media");
+      const pending = await listSessionPendingInputs(scope());
+      expect(pending.items).toHaveLength(1);
+      expect(pending.items[0]?.message).not.toHaveProperty("__openclaw.media");
+      const failure = await failAppend(redelivery.recorder);
+      await settleUserTurnPendingInput(redelivery.recorder, undefined, failure);
+      await closeOpenClawAgentDatabasesAsync();
+      closeOpenClawAgentDatabasesForTest();
+      const next = await preparePhoto(true);
+      expect(next.path).not.toBe(fresh.path);
+      fresh = next;
+      redelivery = attempt("ingress-attempt-2b", fresh.media, undefined, true, "42", undefined, {
+        recoverMedia: fresh.recoverMedia,
+      });
+      expect(await redelivery.stage()).toBe(true);
+      expect(storedRow()).toMatchObject({
+        input_id: receipt?.input_id,
+        request_hash: receipt?.request_hash,
+      });
+      expect(await redelivery.recorder.resolveMessage()).not.toHaveProperty("__openclaw.media");
+    }
     await redelivery.recorder.persistApproved();
     await settleUserTurnPendingInput(redelivery.recorder);
     expect((await listSessionPendingInputs(scope())).items).toEqual([]);
-    const duplicate = attempt("ingress-attempt-3", fresh.media);
+    await closeOpenClawAgentDatabasesAsync();
+    closeOpenClawAgentDatabasesForTest();
+    fresh.recoverMedia?.mockClear();
+    const duplicate = attempt("ingress-attempt-3", fresh.media, undefined, true, "42", undefined, {
+      recoverMedia: fresh.recoverMedia,
+    });
     await duplicate.stage();
+    await duplicate.recorder.validateCommittedReplay?.();
     await duplicate.recorder.persistApproved();
     await settleUserTurnPendingInput(duplicate.recorder);
     const messages = (await loadTranscriptEvents(scope())).filter(
@@ -616,5 +665,26 @@ describe("accepted WhatsApp input redelivery", () => {
     expect(messages).toHaveLength(1);
     expect(JSON.stringify(messages)).not.toContain('"messageId":"alice-photo"');
     expect((await readFile(fresh.path)).length).toBeGreaterThan(0);
+    if (hidden) {
+      expect(fresh.recoverMedia).not.toHaveBeenCalled();
+      expect(JSON.stringify(messages)).not.toContain("image/png");
+      expect(await duplicate.recorder.resolveMessage()).not.toHaveProperty("__openclaw.media");
+      const freshHidden = attempt(
+        "fresh-hidden",
+        fresh.media,
+        undefined,
+        true,
+        "fresh-question",
+        undefined,
+        {
+          recoverMedia: fresh.recoverMedia,
+        },
+      );
+      expect(await freshHidden.stage()).toBe(true);
+      expect(fresh.recoverMedia).not.toHaveBeenCalled();
+      await freshHidden.recorder.persistApproved();
+      await settleUserTurnPendingInput(freshHidden.recorder);
+      expect(await freshHidden.recorder.resolveMessage()).not.toHaveProperty("__openclaw.media");
+    }
   });
 });

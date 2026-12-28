@@ -39,6 +39,7 @@ const {
   setProvider,
   attempt,
   failFirstAppend,
+  failAppend,
   answer,
 } = usePendingInputRedeliveryFixture();
 const download = async (bytes = "jpeg", stage = true, workspaceOnly = false) => {
@@ -419,4 +420,177 @@ it("collects a reclaimed first photo and a second queued attachment in source or
   } finally {
     await settleUserTurnPendingInput(aggregate);
   }
+});
+
+it("projects recovered media after strict matching without repeating the accepted hook", async () => {
+  const original = await download();
+  const retained = {
+    url: "https://example.test/retained.png",
+    contentType: "image/png",
+    messageId: "retained-photo",
+  };
+  const layout = {
+    slots: [
+      { kind: "inline" as const, factIndex: 0 },
+      { kind: "offloaded" as const, factIndex: 1 },
+    ],
+  };
+  const visibleLayout = { slots: [{ kind: "offloaded" as const, factIndex: 0 }] };
+  const beforeMessageWrite = vi.fn(
+    (event: {
+      message: import("../../sessions/user-turn-input.types.js").PersistedUserTurnMessage;
+    }) => ({
+      ...event.message,
+      content:
+        typeof event.message.content === "string"
+          ? `${event.message.content} (approved)`
+          : event.message.content,
+    }),
+  );
+  const receipt = await failFirstAppend([original.fact, retained], undefined, true, undefined, {
+    beforeMessageWrite,
+    mediaImageLayout: layout,
+  });
+  await closeOpenClawAgentDatabasesAsync();
+  closeOpenClawAgentDatabasesForTest();
+  await original.remove();
+  const fresh = await download();
+  const recoverMedia = vi.fn(async () => ({
+    media: [fresh.fact, retained],
+    mediaImageLayout: layout,
+    omittedFactIndexes: [0],
+  }));
+  const retry = attempt("hidden-retry", [retained], undefined, true, "42", undefined, {
+    recoverMedia,
+    beforeMessageWrite,
+    mediaImageLayout: visibleLayout,
+  });
+  expect(await retry.stage()).toBe(true);
+  expect(storedRow()).toEqual({ ...receipt, run_id: "hidden-retry", state: "queued" });
+  expect(await retry.recorder.resolveMessage()).toMatchObject({
+    content: "what is in this photo? (approved)",
+  });
+  expect(await retry.recorder.resolveMessage()).toHaveProperty("__openclaw.media", [retained]);
+  expect(await retry.recorder.resolveMessage()).toHaveProperty(
+    "__openclaw.mediaImageLayout",
+    visibleLayout,
+  );
+  const failure = await failAppend(retry.recorder);
+  await settleUserTurnPendingInput(retry.recorder, undefined, failure);
+  const retried = attempt("hidden-retry-again", [retained], undefined, true, "42", undefined, {
+    recoverMedia,
+    beforeMessageWrite,
+    mediaImageLayout: visibleLayout,
+  });
+  expect(await retried.stage()).toBe(true);
+  await retried.recorder.persistApproved();
+  await settleUserTurnPendingInput(retried.recorder);
+  expect(beforeMessageWrite).toHaveBeenCalledOnce();
+  const messages = (await loadTranscriptEvents(scope())).filter(
+    (event) => isRecord(event) && event.type === "message",
+  );
+  expect(messages).toHaveLength(1);
+  expect(JSON.stringify(messages)).not.toContain("image/jpeg");
+  expect(JSON.stringify(messages)).toContain("(approved)");
+});
+
+it.each(["failed", "stopped", "legacy"] as const)(
+  "keeps withheld-media identity conflicts for %s receipts",
+  async (kind) => {
+    const original = await download();
+    const retained = {
+      url: "https://example.test/retained.png",
+      contentType: "image/png",
+      messageId: "retained-photo",
+    };
+    const layout = {
+      slots: [
+        { kind: "inline" as const, factIndex: 0 },
+        { kind: "offloaded" as const, factIndex: 1 },
+      ],
+    };
+    const visibleLayout = { slots: [{ kind: "offloaded" as const, factIndex: 0 }] };
+    const receipt = await failFirstAppend(
+      [original.fact, retained],
+      kind === "stopped" ? "user-stop" : undefined,
+      kind !== "legacy",
+      undefined,
+      { mediaImageLayout: layout },
+    );
+    const fresh = await download();
+    const changed = await download("different bytes");
+    const cases =
+      kind === "failed"
+        ? [
+            { name: "bytes", media: [changed.fact, retained], layout },
+            {
+              name: "metadata",
+              media: [{ ...fresh.fact, fileName: "another.jpg" }, retained],
+              layout,
+            },
+            {
+              name: "layout",
+              media: [fresh.fact, retained],
+              layout: {
+                slots: [
+                  { kind: "offloaded" as const, factIndex: 0 },
+                  { kind: "offloaded" as const, factIndex: 1 },
+                ],
+              },
+            },
+            {
+              name: "order",
+              media: [retained, fresh.fact],
+              layout: {
+                slots: [
+                  { kind: "inline" as const, factIndex: 1 },
+                  { kind: "offloaded" as const, factIndex: 0 },
+                ],
+              },
+              omitted: [1],
+            },
+            {
+              name: "caption",
+              media: [fresh.fact, retained],
+              layout,
+              text: "a different question",
+            },
+          ]
+        : [{ name: kind, media: [fresh.fact, retained], layout }];
+    for (const entry of cases) {
+      const recoverMedia = vi.fn(async () => ({
+        media: entry.media,
+        mediaImageLayout: entry.layout,
+        omittedFactIndexes: "omitted" in entry ? (entry.omitted ?? [0]) : [0],
+      }));
+      const retry = attempt(
+        `hidden-conflict-${entry.name}`,
+        [retained],
+        "text" in entry ? entry.text : undefined,
+        true,
+        "42",
+        undefined,
+        { recoverMedia, mediaImageLayout: visibleLayout },
+      );
+      await expect(retry.stage()).rejects.toThrow("conflicts");
+      expect(storedRow()).toEqual(receipt);
+      if (kind === "stopped") {
+        expect(recoverMedia).not.toHaveBeenCalled();
+      }
+    }
+  },
+);
+
+it("does not use withheld-media recovery to accept a consumed legacy input", async () => {
+  const original = await download();
+  const committed = attempt("committed", [original.fact]);
+  expect(await committed.stage()).toBe(true);
+  await committed.recorder.persistApproved();
+  await settleUserTurnPendingInput(committed.recorder);
+  const recoverMedia = vi.fn(async () => ({ media: [original.fact], omittedFactIndexes: [0] }));
+  const retry = attempt("consumed-hidden", [], undefined, true, "42", undefined, { recoverMedia });
+  await retry.stage();
+  await expect(retry.recorder.validateCommittedReplay?.()).rejects.toThrow("conflicts");
+  expect(recoverMedia).not.toHaveBeenCalled();
+  await settleUserTurnPendingInput(retry.recorder);
 });

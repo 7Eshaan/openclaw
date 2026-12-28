@@ -503,6 +503,9 @@ export async function processMessage(params: {
           ...replyPlan,
           replyOptions: {
             ...replyPlan.replyOptions,
+            ...(prepared.recoverWithheldMedia
+              ? { recoverWithheldMedia: prepared.recoverWithheldMedia }
+              : {}),
             ...(params.groupHistory !== null &&
             visibleRows &&
             turnAdmission.kind === "dispatch" &&

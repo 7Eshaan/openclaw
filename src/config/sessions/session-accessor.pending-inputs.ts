@@ -78,6 +78,7 @@ import {
   isFinalInputCompletion,
   isRetryableSessionPendingInputEndCause,
   parseSessionPendingInputMessage,
+  projectPendingInputMedia,
 } from "./session-pending-input-value.js";
 import type { SessionPendingInputRow } from "./session-pending-input.types.js";
 import type { PreparedSessionMentionInvitation } from "./session-sharing-authority.types.js";
@@ -142,7 +143,11 @@ function ownerReceipt(
   owner: SessionPendingInputOwner,
   queuedReplay?: true,
 ): SessionPendingInputReceipt {
-  const message = parseSessionPendingInputMessage(owner.messageJson, owner.redeliveredMedia);
+  const message = parseSessionPendingInputMessage(
+    owner.messageJson,
+    owner.redeliveredMedia,
+    owner.omittedMediaFactIndexes,
+  );
   owner.requesterOrigin ??= decodeRequesterOrigin(message["__openclaw"]?.requesterOrigin);
   const receipt: SessionPendingInputReceipt = {
     get state() {
@@ -247,6 +252,7 @@ export function bindSessionPendingInputSources(
   const aggregateOwner: SessionPendingInputOwner = {
     ...first,
     redeliveredMedia: undefined,
+    omittedMediaFactIndexes: undefined,
     assertCurrent: assertSessionPendingInputLifetimeCurrent.bind(undefined, first),
     preparePendingClaim: undefined,
     assertMentionInvitationCurrent: undefined,
@@ -283,6 +289,11 @@ type PendingInputStageOptions = PendingInputRequest & {
   reattachInputId?: string;
   reclaimCancelledSourceTurn?: boolean;
   voiceRedelivery?: VoiceTranscriptRedelivery;
+  recoverMedia?: () => Promise<{
+    message: PersistedUserTurnMessage;
+    omittedFactIndexes: readonly number[];
+    sourceMedia?: PendingInputStageOptions["sourceMedia"];
+  }>;
   sourceMedia?: {
     identities: unknown[];
     legacyIdentities?: unknown[];
@@ -523,6 +534,7 @@ async function stagePreparedPendingInput(
         ? existing
         : undefined;
     let redeliveredMedia: SessionPendingInputOwner["redeliveredMedia"];
+    let omittedMediaFactIndexes: readonly number[] | undefined;
     let reclaimedVoiceTranscript: string | undefined;
     if (
       options.reclaimCancelledSourceTurn &&
@@ -572,6 +584,39 @@ async function stagePreparedPendingInput(
         if (cancelledSourceTurn) {
           redeliveredMedia = options.sourceMedia.locations;
         }
+      }
+    }
+    if (
+      cancelledSourceTurn &&
+      !options.requestFingerprint &&
+      requestHash !== cancelledSourceTurn.request_hash &&
+      options.recoverMedia
+    ) {
+      const recovered = await options.recoverMedia();
+      await assertCurrent();
+      const projected = preparePendingInputRequest({
+        message: projectPendingInputMedia(recovered.message, recovered.omittedFactIndexes),
+        runId: options.runId,
+      });
+      if (!isDeepStrictEqual(projected.stableMessage, stableMessage)) {
+        throw new Error("Recovered source media changes the visible input");
+      }
+      const exact = preparePendingInputRequest({
+        message: recovered.message,
+        runId: options.runId,
+      });
+      const verified = recovered.sourceMedia;
+      const hashes = [exact.requestHash];
+      if (verified && recovered.omittedFactIndexes.every((index) => verified.locations[index])) {
+        hashes.push(sourceTurnMediaRequestHash(recovered.message, verified.identities));
+        if (verified.legacyIdentities) {
+          hashes.push(sourceTurnMediaRequestHash(recovered.message, verified.legacyIdentities));
+        }
+      }
+      if (hashes.includes(cancelledSourceTurn.request_hash)) {
+        requestHash = cancelledSourceTurn.request_hash;
+        redeliveredMedia = verified?.locations;
+        omittedMediaFactIndexes = recovered.omittedFactIndexes;
       }
     }
     const reclaimsCancelledSourceTurn = cancelledSourceTurn?.request_hash === requestHash;
@@ -877,6 +922,7 @@ async function stagePreparedPendingInput(
               transcriptInputId: staged.input_id,
               messageJson: staged.message_json,
               redeliveredMedia,
+              omittedMediaFactIndexes,
               assertCurrent: () => {
                 store.assertCurrent();
                 assertAdmittedCurrent();

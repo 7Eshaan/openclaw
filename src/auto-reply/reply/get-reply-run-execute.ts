@@ -408,6 +408,33 @@ export async function executePreparedReplyRun(
     (userTurnInput
       ? createUserTurnTranscriptRecorder({
           input: userTurnInput,
+          ...(opts?.recoverWithheldMedia
+            ? {
+                recoverMedia: async () => {
+                  const withheld = opts.recoverWithheldMedia?.() ?? [];
+                  const rawContext = { ...ctx, media: [...withheld, ...ctxMediaForPersistence] };
+                  const rawImages = await resolveCurrentTurnImages({
+                    ctx: rawContext,
+                    cfg,
+                    images: opts.images,
+                    imageOrder: opts.imageOrder,
+                    extractedFileImages: opts.extractedFileImages,
+                  });
+                  const media = [...rawContext.media, ...(opts.media ?? [])];
+                  return {
+                    media,
+                    mediaImageLayout: buildPersistedMediaImageLayout({
+                      ctx: rawContext,
+                      media,
+                      ctxMediaCount: rawContext.media.length,
+                      imageOrder: rawImages.imageOrder,
+                      imageSourceIndexes: rawImages.imageSourceIndexes,
+                    }),
+                    omittedFactIndexes: withheld.map((_fact, index) => index),
+                  };
+                },
+              }
+            : {}),
           resolveInput: userTurnMediaForPersistence.some((fact) => fact.source === "quote")
             ? () => userTurnInput
             : undefined,

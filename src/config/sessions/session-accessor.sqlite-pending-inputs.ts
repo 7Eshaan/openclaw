@@ -301,14 +301,19 @@ export function projectLivePendingInputMedia(
   const owner = owners.live.get(row.input_id);
   if (
     row.state !== "queued" ||
-    !owner?.redeliveredMedia ||
+    !owner ||
+    (!owner.redeliveredMedia && !owner.omittedMediaFactIndexes) ||
     owner.consumed ||
     owner.messageJson !== row.message_json ||
     !hasRegisteredSessionPendingInputOwner(databasePath, row)
   ) {
     return row;
   }
-  const message = parseSessionPendingInputMessage(row.message_json, owner.redeliveredMedia);
+  const message = parseSessionPendingInputMessage(
+    row.message_json,
+    owner.redeliveredMedia,
+    owner.omittedMediaFactIndexes,
+  );
   return { ...row, message_json: JSON.stringify(message) };
 }
 
@@ -757,6 +762,7 @@ export function resolveSessionPendingInputAppend(
   const input = parseSessionPendingInputMessage(
     row?.message_json ?? owner.messageJson,
     owner.redeliveredMedia,
+    owner.omittedMediaFactIndexes,
   );
   const requesterSettleRecovery =
     row?.origin_source_json &&
