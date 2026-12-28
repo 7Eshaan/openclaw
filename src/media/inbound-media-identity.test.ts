@@ -127,8 +127,8 @@ it.skipIf(process.platform === "win32")(
   },
 );
 
-it.each(["unchanged", "changed bytes", "changed metadata", "missing marker"])(
-  "reuses only verified existing workspace identity without copying: %s",
+it.each(["unchanged", "changed bytes", "changed metadata", "missing marker", "removed old files"])(
+  "binds accepted workspace metadata only for full-request comparison: %s",
   async (condition) => {
     const previous = await stagedFixture(workspace);
     const accepted = await identifyInboundMedia([previous.fact], workspace);
@@ -141,7 +141,12 @@ it.each(["unchanged", "changed bytes", "changed metadata", "missing marker"])(
     if (condition === "missing marker") {
       await fs.unlink(path.join(workspace, inputDirectory, ".gitignore"));
     }
+    if (condition === "removed old files") {
+      await fs.rm(path.dirname(previous.fact.path), { recursive: true });
+      await fs.unlink(previous.saved);
+    }
     const before = (await listDirectoryTreeStrict(workspace)).map((entry) => entry.relativePath);
+    const unchangedIncoming = structuredClone(incoming);
     const recovered = await identifyRecoveredInboundMedia(
       [incoming],
       [previous.fact],
@@ -149,15 +154,23 @@ it.each(["unchanged", "changed bytes", "changed metadata", "missing marker"])(
       workspace,
     );
     expect(recovered?.locations).toEqual([{ path: fresh }]);
-    if (condition === "unchanged") {
-      expect(recovered?.identities).toEqual(accepted?.identities);
-    } else {
+    if (condition === "changed bytes" || condition === "changed metadata") {
       expect(recovered?.identities).not.toEqual(accepted?.identities);
-      expect(recovered).toEqual(await identifyInboundMedia([incoming], workspace));
+      if (condition === "changed metadata") {
+        expect(recovered).toEqual(await identifyInboundMedia([incoming], workspace));
+      }
+    } else {
+      expect(recovered?.identities).toEqual(accepted?.identities);
     }
+    expect(incoming).toEqual(unchangedIncoming);
     expect((await listDirectoryTreeStrict(workspace)).map((entry) => entry.relativePath)).toEqual(
       before,
     );
-    expect(await fs.readFile(previous.fact.path, "utf8")).toBe("jpeg");
+    if (condition === "removed old files") {
+      await expect(fs.stat(previous.fact.path)).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(fs.stat(previous.saved)).rejects.toMatchObject({ code: "ENOENT" });
+    } else {
+      expect(await fs.readFile(previous.fact.path, "utf8")).toBe("jpeg");
+    }
   },
 );

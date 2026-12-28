@@ -828,6 +828,31 @@ describe("runPreparedReply media-only handling", () => {
     it.each([
       { name: "host image" },
       { name: "workspace image", workspaceOnly: true },
+      {
+        name: "deleted workspace inputs",
+        workspaceOnly: true,
+        removeOriginalFiles: true,
+        repeatFailure: true,
+      },
+      {
+        name: "deleted described workspace inputs",
+        workspaceOnly: true,
+        removeOriginalFiles: true,
+        described: true,
+      },
+      {
+        name: "deleted workspace byte conflict",
+        workspaceOnly: true,
+        removeOriginalFiles: true,
+        changedBytes: true,
+        conflict: true,
+      },
+      {
+        name: "normal visible replay with deleted workspace inputs",
+        workspaceOnly: true,
+        removeOriginalFiles: true,
+        normalVisibleReplay: true,
+      },
       { name: "workspace byte conflict", workspaceOnly: true, changedBytes: true, conflict: true },
       { name: "described host image", described: true, repeatFailure: true },
       { name: "described workspace image", described: true, workspaceOnly: true },
@@ -847,6 +872,12 @@ describe("runPreparedReply media-only handling", () => {
         name: "described image with prepared page",
         described: true,
         page: "Prepared page excerpt.\nSecond line.",
+      },
+      {
+        name: "unchanged public paragraph fixture remains ambiguous",
+        described: true,
+        page: "First chunk\n\nSecond chunk",
+        conflict: true,
       },
       {
         name: "changed prepared page",
@@ -933,6 +964,8 @@ describe("runPreparedReply media-only handling", () => {
         hookChanged = false,
         hydrationSuppressed = false,
         changedBytes = false,
+        removeOriginalFiles = false,
+        normalVisibleReplay = false,
       }) => {
         const path = await import("node:path");
         const fs = await import("node:fs/promises");
@@ -1142,7 +1175,9 @@ describe("runPreparedReply media-only handling", () => {
         };
         const stage = vi.spyOn(staging, "stageReplyMedia");
         try {
-          const original = context([await download()]);
+          const originalDownload = await download();
+          const originalNativePath = originalDownload.path;
+          const original = context([originalDownload]);
           if (described) {
             await applyMediaUnderstanding({ ctx: original, cfg });
           }
@@ -1183,11 +1218,58 @@ describe("runPreparedReply media-only handling", () => {
           const understandingCalls = understanding.mock.calls.length;
           const hookCalls = hook.mock.calls.length;
           const attachmentCalls = vi.mocked(resolveAgentTurnAttachments).mock.calls.length;
-          const originalFiles = await workspaceFiles();
+          let originalFiles = await workspaceFiles();
           await closeOpenClawAgentDatabasesAsync();
           closeOpenClawAgentDatabasesForTest();
           expect(replay.storedRow()).toEqual(accepted);
+          const originalStagedPath = path.resolve(
+            workspaceDir,
+            expectDefined(original.media?.[0]?.path, "expected original staged media path"),
+          );
+          if (removeOriginalFiles) {
+            expect(path.dirname(path.dirname(originalStagedPath))).toBe(
+              path.join(workspaceDir, "media", "inbound"),
+            );
+            expect(await fs.readFile(originalStagedPath)).toEqual(bytes);
+            expect(await fs.readFile(originalNativePath)).toEqual(bytes);
+            await fs.rm(path.dirname(originalStagedPath), { recursive: true });
+            await fs.unlink(originalNativePath);
+            await expect(fs.stat(originalStagedPath)).rejects.toMatchObject({ code: "ENOENT" });
+            await expect(fs.stat(originalNativePath)).rejects.toMatchObject({ code: "ENOENT" });
+            expect(replay.storedRow()).toEqual(accepted);
+            originalFiles = await workspaceFiles();
+          }
           const fresh = await download(changedBytes);
+          expect(fresh.path).not.toBe(originalNativePath);
+          if (normalVisibleReplay) {
+            const control = context([fresh]);
+            await staging.stageReplyMedia({
+              run: undefined,
+              ctx: control,
+              sessionCtx: control,
+              cfg,
+              agentId: "main",
+              sessionKey: scope.sessionKey,
+              workspaceDir,
+              sessionEntry: entry,
+            });
+            const restored = await prepare(control, "normal-visible-retry", false);
+            expect(restored.error).toBeUndefined();
+            expect(restored.staged).toBe(true);
+            expect(restored.appended).toBe(true);
+            expect(restored.saved?.content).toBe(raw);
+            expect(restored.saved).toHaveProperty("__openclaw.media");
+            const currentPath = path.resolve(
+              workspaceDir,
+              expectDefined(control.media?.[0]?.path, "expected visible replay media path"),
+            );
+            expect(currentPath).not.toBe(originalStagedPath);
+            expect(await fs.readFile(currentPath)).toEqual(bytes);
+            await expect(fs.stat(originalStagedPath)).rejects.toMatchObject({ code: "ENOENT" });
+            await expect(fs.stat(originalNativePath)).rejects.toMatchObject({ code: "ENOENT" });
+            expect(stage).toHaveBeenCalledTimes(2);
+            return;
+          }
           const recover = vi.fn(() => [fresh]);
           const visible = context([], "42", visibleText);
           if (repeatFailure) {

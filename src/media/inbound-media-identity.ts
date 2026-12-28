@@ -145,16 +145,13 @@ export async function identifyRecoveredInboundMedia(
     ) {
       continue;
     }
-    const previous = await identifyInboundMedia([prior], cwd);
-    const verified = asOptionalRecord(previous?.identities[0]);
-    if (
-      previous?.locations[0]?.workspaceDir === cwd &&
-      identity?.sha256 === verified?.sha256 &&
-      isDeepStrictEqual({ ...metadata, workspaceDir: cwd }, verified?.metadata)
-    ) {
-      current.identities[index] = verified;
+    const { path: _path, url: _url, ...acceptedMetadata } = prior;
+    const boundMetadata = { ...metadata, workspaceDir: cwd };
+    if (isDeepStrictEqual(boundMetadata, acceptedMetadata)) {
+      const comparison = { metadata: boundMetadata, sha256: identity?.sha256 };
+      current.identities[index] = comparison;
       if (current.legacyIdentities) {
-        current.legacyIdentities[index] = verified;
+        current.legacyIdentities[index] = comparison;
       }
     }
   }
