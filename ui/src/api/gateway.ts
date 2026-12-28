@@ -262,7 +262,7 @@ export class GatewayBrowserClient {
           const frame = parts.receive(raw);
           if (frame === false) {
             this.#lastInboundActivityAt = this.#silentSendAt = watchTime();
-            const watch = this.#awaitingReply.get(parts.receivingId!);
+            const watch = this.#awaitingReply.get(parts.receivingId()!);
             watch?.window?.(true);
             delete watch?.chat;
             this.#clearInboundSilenceProbe();
@@ -775,8 +775,8 @@ export class GatewayBrowserClient {
     let probe = this.#inboundSilenceProbe;
     if (probe && elapsedMs(probe.started, now) >= probe.expiresAfterMs) {
       const measured = elapsedMs(probe.started, now) < (probe.calibrated ?? 0);
-      const [send, ...others] = this.#awaitingReply.values();
-      if (measured && send?.chat && send.kind === "send" && !others.some((r) => r.chat)) {
+      const grants = [...this.#awaitingReply.values()].filter((r) => r.chat);
+      if (measured && grants.length && grants.every((r) => r.kind === "send" && r.chat === epoch)) {
         return;
       }
       if (!wake) {
@@ -813,7 +813,7 @@ export class GatewayBrowserClient {
       const confirmAfterMs = Math.ceil(timeoutMs / 2);
       probe = {
         idle: Boolean(idle && !first && !epoch),
-        calibrated: calibrated && (epoch || passive) ? confirmAfterMs + timeoutMs : undefined,
+        calibrated: calibrated && (epoch || !first) ? confirmAfterMs + timeoutMs : undefined,
         started: now,
         confirmAfterMs,
         expiresAfterMs: confirmAfterMs + timeoutMs,
@@ -895,14 +895,15 @@ export class GatewayBrowserClient {
     return [...this.#awaitingReply.entries()].find(([id, { chat, kind, window }]) => {
       const held = at === "active" ? kind : overlap && kind === "history";
       const matched = chat && (!at || chat === at || (held && elapsedMs(chat) < CHAT_WAIT_MS));
-      return matched || (!at && window && this.#replyParts?.receivingId === id);
+      return matched || (!at && window && this.#replyParts?.receivingId() === id);
     })?.[1];
   }
 
   #mayReplaceEarly(probe: SilenceProbe): boolean {
     const epoch = this.#silentSendAt?.chatSent;
     const waiting = probe.recovery === "reading" || (epoch && this.#chatGrant(epoch));
-    return this.#inboundSilenceProbe === probe && !this.#unrepeatable.size && !waiting;
+    const busy = waiting || this.#unrepeatable.size || this.#chatGrant("active");
+    return this.#inboundSilenceProbe === probe && !busy;
   }
 
   async #replaceSilentSocket(probe: SilenceProbe): Promise<void> {
@@ -919,9 +920,6 @@ export class GatewayBrowserClient {
           )
         : WAKE_REPLY_GRACE_MS;
       await pause(graceMs);
-      if (this.#chatGrant("active")) {
-        return;
-      }
       if (
         reachable &&
         this.#mayReplaceEarly(probe) &&
@@ -1188,8 +1186,6 @@ export class GatewayBrowserClient {
             if (!held && probe && !probe.abort.signal.aborted && !this.#silentSendAt.chatSent) {
               const cap = elapsedMs(probe.started, now) + CHAT_WAIT_MS;
               probe.expiresAfterMs = granted ? cap : Math.min(probe.expiresAfterMs, cap);
-            } else if (probe?.calibrated && !this.#chatGrant()) {
-              probe.expiresAfterMs = Math.max(probe.expiresAfterMs, probe.calibrated);
             }
             const at = (this.#silentSendAt.chatSent ??= held || { ...now });
             Object.assign(now, { chat: granted ? at : undefined, kind, window });

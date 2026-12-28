@@ -2,10 +2,12 @@ import type {
   GatewaySessionMessageSubscription,
   GatewaySessionMessageSubscriptionOptions,
 } from "@openclaw/gateway-client/browser";
+import { retryAsync } from "@openclaw/retry";
 import { canSubscribeSessionApprovals } from "../app/session-approval-access.ts";
 import { areUiSessionKeysEquivalent } from "../lib/sessions/session-key.ts";
 import {
   GatewayBrowserClient,
+  GatewayRequestError as GatewayError,
   type GatewayBrowserClientOptions,
   type GatewayEventFrame,
 } from "./gateway.ts";
@@ -249,7 +251,12 @@ export class EarlyGateway {
       this.drain();
       for (const handle of release) {
         owned?.add(handle);
-        await this.subscriptionRuntime?.releaseGatewaySessionMessageSubscription(handle);
+        const drop = this.subscriptionRuntime?.releaseGatewaySessionMessageSubscription;
+        await retryAsync(async () => drop?.(handle), {
+          attempts: owns?.() ? 2 : 1,
+          shouldRetry: (e) => e instanceof GatewayError && e.code === "UNAVAILABLE" && e.retryable,
+          retryAfterMs: (e) => (e instanceof GatewayError ? e.retryAfterMs : undefined),
+        });
         owned?.delete(handle);
       }
     }
