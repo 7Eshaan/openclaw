@@ -237,12 +237,11 @@ export function createSessionScopedOperations(host: SessionScopedOperationsHost)
       if (!isCurrent()) {
         throw new Error("Session message subscription completed on a replaced Gateway connection");
       }
-      const drop = async (handle: SessionMessageSubscription) => {
+      const drop = async (handle: SessionMessageSubscription, retry = true): Promise<void> => {
         ownedSubscriptions.add(handle);
-        try {
-          await unsubscribeMessages(handle);
-        } catch (error) {
-          if (!(error instanceof GatewayError && error.code === "UNAVAILABLE" && error.retryable)) {
+        return unsubscribeMessages(handle).catch(async (error: unknown) => {
+          const busy = error instanceof GatewayError && error.code === "UNAVAILABLE";
+          if (!busy || !error.retryable || (!retry && isGatewayAvailable(host.gateway.snapshot))) {
             throw error;
           }
           await sleepWithAbort(error.retryAfterMs ?? 300);
@@ -252,11 +251,8 @@ export function createSessionScopedOperations(host: SessionScopedOperationsHost)
             await wait.finally(host.gateway.subscribe((s) => isGatewayAvailable(s) && resolve()));
             resumeCleanup = undefined;
           }
-          if (!isCurrent()) {
-            throw error;
-          }
-          await unsubscribeMessages(handle);
-        }
+          return isCurrent() ? drop(handle, false) : Promise.reject(error);
+        });
       };
       const early = takeEarlyGatewaySubscription(client, normalizedKey, options, isCurrent, drop);
       const subscription =
