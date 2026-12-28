@@ -53,7 +53,13 @@ it.each([
   "quoted-contact",
   "revoked-contact",
   "newer-native-preview",
+  "quoted-photo",
+  "revoked-photo",
+  "wrong-sender-photo",
+  "direct-photo-with-quote",
 ] as const)("keeps queued WhatsApp quote context current (%s)", async (kind) => {
+  const isPhoto = kind.endsWith("photo") || kind === "direct-photo-with-quote";
+  const directPhoto = kind === "direct-photo-with-quote";
   const multipleQuestions = kind === "standalone" || kind === "late-mentioned-edit";
   const isLastContact = kind === "contact-last-without-preview";
   const revokedContact = kind === "revoked-contact";
@@ -109,6 +115,16 @@ it.each([
       backgroundTasks,
       replyResolver: async () => undefined,
       dispatchReplyFromConfig: async ({ ctx, replyOptions }) => {
+        if (isPhoto) {
+          expect(ctx.media).toMatchObject([
+            directPhoto
+              ? { path: "/tmp/direct-photo.png" }
+              : { path: "/tmp/quoted-photo.png", source: "quote", messageId: "note" },
+          ]);
+          if (directPhoto) {
+            expect(ctx.media?.[0]?.source).toBeUndefined();
+          }
+        }
         const project = () =>
           buildInboundUserContext(ctx, undefined, undefined, replyOptions?.pendingGroupHistory);
         const enqueue = () => {
@@ -149,7 +165,11 @@ it.each([
         admission: { conversation: { kind: "group", id: group }, sender: { id: "+" + sender } },
       });
     try {
-      const note = inbound("note", isContact ? "<contact>" : "Delivery is Thursday", "111");
+      const note = inbound(
+        "note",
+        isPhoto ? "<media:image>" : isContact ? "<contact>" : "Delivery is Thursday",
+        "111",
+      );
       if (isContact) {
         note.payload.channelStructuredContext = [
           { label: "WhatsApp contact", source: "whatsapp", type: "contact", payload: contact },
@@ -183,18 +203,37 @@ it.each([
       question.quote = {
         context: {
           id: "note",
-          body: quotedContact
-            ? "<contact>"
-            : isContact
-              ? "[quoted message unavailable]"
-              : nativePreviewIsNewer
-                ? "Delivery is Friday"
-                : "Delivery is Thursday",
+          body: isPhoto
+            ? ""
+            : quotedContact
+              ? "<contact>"
+              : isContact
+                ? "[quoted message unavailable]"
+                : nativePreviewIsNewer
+                  ? "Delivery is Friday"
+                  : "Delivery is Thursday",
           sender: { jid: "111@s.whatsapp.net", label: "Alice" },
           ...(quotedContact ? { contact } : {}),
+          ...(isPhoto ? { media: { contentType: "image/png", kind: "image" as const } } : {}),
         },
       };
+      if (isPhoto) {
+        question.payload.media = directPhoto
+          ? { path: "/tmp/direct-photo.png", type: "image/png", kind: "image" }
+          : {
+              path: "/tmp/quoted-photo.png",
+              type: "image/png",
+              kind: "image",
+              source: "quote",
+              messageId: "note",
+            };
+      }
       await handler(question);
+      if (kind === "revoked-photo" || kind === "wrong-sender-photo" || directPhoto) {
+        const revoke = inbound("note", "", kind === "wrong-sender-photo" ? "222" : "111");
+        revoke.event.revision = "revoke";
+        await handler(revoke);
+      }
       if (revokedContact) {
         const revoke = inbound("note", "", "111");
         revoke.event.revision = "revoke";
@@ -205,11 +244,11 @@ it.each([
         secondQuestion.quote = question.quote;
         await handler(secondQuestion);
       }
-      if (!isContact && !nativePreviewIsNewer) {
+      if (!isContact && !nativePreviewIsNewer && !isPhoto) {
         await handler(edit);
       }
       expect(queued).toHaveLength(multipleQuestions ? 2 : 1);
-      if (!isContact && !nativePreviewIsNewer) {
+      if (!isContact && !nativePreviewIsNewer && !isPhoto) {
         for (const project of projections) {
           const { text } = project();
           expect(text).not.toContain("Thursday");
@@ -233,7 +272,14 @@ it.each([
       });
       expect(prompt).toContain(questionText);
       expect(prompt).toContain('"message_id":"note","sender_label":"Alice"');
-      if (revokedContact) {
+      if (isPhoto) {
+        const snapshot = projections[0]!().pendingGroupHistory?.replyTarget?.snapshot?.();
+        if (kind === "revoked-photo" || directPhoto) {
+          expect(snapshot).toMatchObject({ messageId: "note", body: null });
+        } else {
+          expect(snapshot?.body).not.toBeNull();
+        }
+      } else if (revokedContact) {
         for (const text of [prompt, ...projections.map((project) => project().text)]) {
           expect(text).not.toMatch(/Dispatch Desk|\+12025550110|\+12025550120/);
         }

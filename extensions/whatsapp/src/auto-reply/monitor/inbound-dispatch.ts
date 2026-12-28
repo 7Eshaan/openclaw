@@ -223,6 +223,7 @@ export async function prepareWhatsAppInboundContext(params: {
             url: params.msg.payload.media?.url ?? params.msg.payload.media?.path,
             contentType: params.msg.payload.media?.type,
             kind: params.msg.payload.media?.kind,
+            messageId: params.msg.payload.media?.messageId,
           },
         ]
       : undefined,
@@ -255,6 +256,7 @@ export async function prepareWhatsAppInboundContext(params: {
             id: params.visibleReplyTo.id,
             body: params.visibleReplyTo.body,
             sender: params.visibleReplyTo.sender?.label ?? undefined,
+            media: params.msg.payload.media?.source === "quote" ? media : undefined,
             structuredContext: quotedContact
               ? [
                   {
@@ -270,7 +272,7 @@ export async function prepareWhatsAppInboundContext(params: {
       groupSystemPrompt: params.groupSystemPrompt,
       channelStructuredContext: params.msg.payload.channelStructuredContext,
     },
-    media,
+    media: params.msg.payload.media?.source === "quote" ? undefined : media,
     messageId: eventId,
     timestamp: params.msg.event.timestamp,
     from: conversationId,

@@ -7,6 +7,7 @@ import { Type } from "typebox";
 import { afterEach, expect, it, vi } from "vitest";
 import { useAutoCleanupTempDirTracker } from "../../../test/helpers/temp-dir.js";
 import { createQueueTestRun } from "../../auto-reply/reply/queue.test-helpers.js";
+import type { QueuedSteeringContext } from "../../auto-reply/reply/queue/types.js";
 import { bindQueuedMessageRefresh } from "../../auto-reply/reply/queued-message-refresh.js";
 import { upsertSessionEntryCore } from "../../config/sessions/session-accessor.js";
 import { readRuntimePromptMediaFacts } from "../../media/media-facts.js";
@@ -492,6 +493,73 @@ it.each(["sessions_send", "subagent_settle"] as const)(
     const after = inputs[1]!;
     expect(JSON.stringify(after.slice(0, before.length))).toBe(JSON.stringify(before));
     expect(JSON.stringify(before)).toContain(`sourceTool=${sourceTool}`);
+  },
+);
+
+it.each(["live", "checkpoint"] as const)(
+  "drops withdrawn quoted pixels and recorded media at the %s boundary",
+  async (route) => {
+    const { session, sessionManager } = await createTestSession();
+    installTranscriptBoundary(session, { sessionVersion: 4 });
+    const held = holdInitialRequest("Done");
+    const image = { type: "image" as const, data: "cXVvdGVk", mimeType: "image/png" };
+    const media = [{ path: "/test/withdrawn-quote.png", contentType: "image/png" }];
+    const input = { text: "Describe this", media };
+    const recorder = createUserTurnTranscriptRecorder({
+      input,
+      resolveInput: () => input,
+      target: createTestUserTurnTranscriptTarget(),
+    });
+    const submitted = createDeferredCore<Context["messages"]>();
+    const currentInboundContext: QueuedSteeringContext = {
+      text: "",
+      refreshQueuedMessage: async () => {
+        input.media = [];
+        recorder.replaceTextBeforePersistence?.("Describe this");
+        const message = await recorder.resolveMessage();
+        if (!message) {
+          throw new Error("Missing refreshed input");
+        }
+        return {
+          prompt: "Describe this",
+          transcriptPrompt: "Describe this",
+          message,
+          attachments: {
+            images: [],
+            imageOrder: [],
+            media: [],
+            mediaImageLayout: { slots: [] },
+          },
+        };
+      },
+    };
+    await withHeldPrompt(session, held, async (queue) => {
+      await queue("[media attached: withdrawn-quote.png]\nDescribe this", {
+        images: [image],
+        media,
+        userTurnTranscriptRecorder: recorder,
+        currentInboundContext,
+      });
+      if (route === "live") {
+        streamMocks.streamSimple.mock.calls[0]?.[2]?.onActiveResponse?.({
+          steer: async (messages) => {
+            submitted.resolve(structuredClone([...messages]));
+            return true;
+          },
+          needsContinuation: () => true,
+        });
+        const messages = await submitted.promise;
+        expect(JSON.stringify(messages)).not.toMatch(/cXVvdGVk|withdrawn-quote/);
+      }
+    });
+    expect(JSON.stringify(held.requests.slice(1))).not.toMatch(/cXVvdGVk|withdrawn-quote/);
+    expect(
+      sessionManager.buildSessionContext().messages.filter((message) => message.role === "user"),
+    ).toMatchObject([{ role: "user" }, { content: "Describe this" }]);
+    expect(JSON.stringify(sessionManager.buildSessionContext().messages)).not.toMatch(
+      /cXVvdGVk|withdrawn-quote/,
+    );
+    expect(recorder.getPersistedMessage?.()).not.toHaveProperty("__openclaw.media");
   },
 );
 

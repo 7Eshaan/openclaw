@@ -854,6 +854,7 @@ export async function prepareReplyRunContext(params: RunPreparedReplyParams) {
           }
         : undefined;
     return {
+      mediaNote: generatedMedia,
       inboundMediaIndexes: generatedMedia.mediaIndexes,
       ...(media.length > 0 ? { media } : {}),
       prefixedCommandBody: annotateBody(additions.prefixedBody ?? base.effectiveBaseBody),

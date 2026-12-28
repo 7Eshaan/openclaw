@@ -578,7 +578,19 @@ export abstract class AgentSessionPrompting extends AgentSessionBase {
         const edit = await refresh(text);
         if (edit) {
           transcriptContext.message = edit.message;
-          promptMessage.content = [{ type: "text", text: edit.prompt }, ...(images ?? [])];
+          const refreshedImages = edit.attachments ? edit.attachments.images : images;
+          Reflect.deleteProperty(promptMessage, "__openclaw");
+          Object.assign(
+            promptMessage,
+            this.createUserMessage(edit.prompt, refreshedImages, edit.message),
+          );
+          if (edit.attachments) {
+            attachRuntimePromptMediaFacts(
+              promptMessage,
+              edit.attachments.media ?? [],
+              edit.attachments.imageOrder,
+            );
+          }
           attachSteeringRuntimeContext(promptMessage, currentInboundContext);
         }
         return undefined;

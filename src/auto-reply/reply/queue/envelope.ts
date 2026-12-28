@@ -12,7 +12,11 @@ import {
 } from "../../../sessions/user-turn-transcript.js";
 import { extractTextFromChatContent } from "../../../shared/chat-content.js";
 import { buildCollectPrompt } from "../../../utils/queue-helpers.js";
-import { getFollowupOriginRouting, hasPreparedCurrentTurnImages } from "./delivery-context.js";
+import {
+  collectCurrentInboundContext,
+  getFollowupOriginRouting,
+  hasPreparedCurrentTurnImages,
+} from "./delivery-context.js";
 import type { FollowupRun, InternalFollowupRun } from "./types.js";
 type OriginRoutingMetadata = Pick<
   InternalFollowupRun,
@@ -130,9 +134,45 @@ export function collectQueuedPromptMedia(
     ...(currentTurnImagesPrepared ? { currentTurnImagesPrepared: true as const } : {}),
     ...(currentTurnImagesPrepared || images.length > 0 ? { images } : {}),
     ...(currentTurnImagesPrepared || imageOrder.length > 0 ? { imageOrder } : {}),
-    ...(mediaImageLayout ? { mediaImageLayout } : {}),
-    ...(media.length > 0 ? { media } : {}),
+    mediaImageLayout,
+    media: media.length > 0 ? media : undefined,
   };
+}
+
+export async function refreshQueuedFollowupSources(run: InternalFollowupRun): Promise<void> {
+  const sources: readonly InternalFollowupRun[] = run.controllerClaim?.sources ?? [
+    run.controllerInput?.source ?? run,
+  ];
+  let refreshed = false;
+  for (const source of sources) {
+    const edit = await source.refreshQueuedMessage?.(source.prompt);
+    if (!edit) {
+      continue;
+    }
+    Object.assign(source, edit.attachments, {
+      prompt: edit.prompt,
+      transcriptPrompt: edit.transcriptPrompt,
+    });
+    refreshed = true;
+  }
+  if (!refreshed) {
+    return;
+  }
+  const items = [...sources];
+  const source = items[0]!;
+  Object.assign(run, collectQueuedPromptMedia(items), {
+    prompt:
+      items.length > 1
+        ? buildCollectPrompt({
+            title: "[Queued messages while agent was busy]",
+            items,
+            renderItem: renderCollectItem,
+          })
+        : source.prompt,
+    transcriptPrompt:
+      items.length > 1 ? buildCollectTranscriptInput(items).text : source.transcriptPrompt,
+    currentInboundContext: collectCurrentInboundContext(items),
+  });
 }
 
 export function buildCollectTranscriptInput(
