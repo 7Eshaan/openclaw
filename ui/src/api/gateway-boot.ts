@@ -14,6 +14,7 @@ const MAX_BOOT_EVENTS = 256;
 const MAX_BOOT_BYTES = 2 * 1024 * 1024;
 const MAX_BOOT_WAIT_MS = 10_000;
 const boots = new WeakMap<GatewayBrowserClient, EarlyGateway>();
+type SubscriptionOptions = GatewaySessionMessageSubscriptionOptions;
 
 export class EarlyGateway {
   readonly client: GatewayBrowserClient;
@@ -25,10 +26,11 @@ export class EarlyGateway {
   private active = true;
   private draining = false;
   private subscription: Promise<GatewaySessionMessageSubscription> | undefined;
+  private claim?: (extend?: boolean) => boolean;
   private subscriptionRuntime:
     | typeof import("../lib/sessions/session-message-subscriptions.runtime.ts")
     | undefined;
-  private readonly timeout: ReturnType<typeof setTimeout>;
+  private timeout: ReturnType<typeof setTimeout>;
 
   constructor(
     private readonly options: GatewayBrowserClientOptions,
@@ -63,7 +65,7 @@ export class EarlyGateway {
         this.owner?.onHello?.(hello, this.earlyCatalog);
       },
       onEvent: (event) => {
-        if (!this.active) {
+        if (!this.active || (this.draining && !this.events.length && this.claim?.())) {
           this.owner?.onEvent?.(event);
         } else if (this.events.length >= MAX_BOOT_EVENTS) {
           this.fallback();
@@ -99,7 +101,7 @@ export class EarlyGateway {
       onRequestTiming: (timing) => this.owner?.onRequestTiming?.(timing),
     });
     this.timeout = setTimeout(
-      () => (this.owner && !this.client.hello ? this.drain() : this.fallback()),
+      () => (this.owner && !this.client.hello ? this.drain() : this.expire()),
       MAX_BOOT_WAIT_MS,
     );
     boots.set(this.client, this);
@@ -131,7 +133,7 @@ export class EarlyGateway {
         }
         this.subscriptionRuntime = runtime;
         return runtime
-          .getGatewaySessionMessageSubscriptionCoordinator(this.client, {
+          .getGatewaySessionMessageSubscriptionCoordinator(this.client.sessionMessageRequests, {
             keysEquivalent: areUiSessionKeysEquivalent,
           })
           .acquire(this.sessionKey, {
@@ -189,7 +191,7 @@ export class EarlyGateway {
     return this.client;
   }
 
-  async takeSubscription(key: string, options: GatewaySessionMessageSubscriptionOptions) {
+  async takeSubscription(key: string, options: SubscriptionOptions, owns?: () => boolean) {
     if (!this.active) {
       return null;
     }
@@ -203,30 +205,38 @@ export class EarlyGateway {
     const pending = this.subscription;
     this.subscription = undefined;
     if (!pending) {
+      this.claim = this.draining && owns?.() && !this.claim?.() ? undefined : this.claim;
       this.drain();
       return null;
     }
     const historyMatches = JSON.stringify(options.initialHistory) === JSON.stringify(this.history);
+    const live = () =>
+      owns?.() === true && !options.signal?.aborted && globalThis.location?.href === this.location;
+    this.claim = this.owner && owns ? (extend) => (!extend || historyMatches) && live() : undefined;
     try {
       const subscription = await pending;
       const runtime = this.subscriptionRuntime;
-      if (!this.active || !runtime) {
+      if (!this.active || !runtime || this.claim?.() === false) {
         throw new Error("Early Gateway retired");
       }
       if (options.includeLiveToolOutput) {
+        void (this.claim && this.drain());
         const upgraded = await runtime
-          .getGatewaySessionMessageSubscriptionCoordinator(this.client)
+          .getGatewaySessionMessageSubscriptionCoordinator(this.client.sessionMessageRequests)
           .acquire(this.sessionKey, {
             includeApprovals: subscription.includeApprovals,
             includeLiveToolOutput: true,
-          });
+          })
+          .finally(() => runtime.releaseGatewaySessionMessageSubscription(subscription));
         if (
           !this.active ||
+          this.claim?.() === false ||
           (upgraded.approvalReplay !== undefined && !this.retain(upgraded.approvalReplay))
         ) {
+          this.fallback();
+          await runtime.releaseGatewaySessionMessageSubscription(upgraded);
           throw new Error("Early Gateway connection retired");
         }
-        await runtime.releaseGatewaySessionMessageSubscription(subscription);
         return upgraded;
       }
       if (!historyMatches) {
@@ -234,17 +244,21 @@ export class EarlyGateway {
       }
       return subscription;
     } finally {
+      if (this.claim?.() === false) {
+        this.fallback();
+      }
+      this.claim = undefined;
       this.drain();
     }
   }
 
   private drain() {
-    if (this.draining) {
+    if (this.claim && this.draining && this.events.length) {
       return;
     }
     this.draining = true;
     const next = () => {
-      if (!this.active) {
+      if (!this.active || this.claim?.() === false) {
         return;
       }
       const event = this.events.shift();
@@ -255,7 +269,7 @@ export class EarlyGateway {
           console.error("[gateway] event handler error:", error);
         }
         queueMicrotask(next);
-      } else {
+      } else if (!this.claim) {
         this.active = false;
         clearTimeout(this.timeout);
         this.bytes = 0;
@@ -263,6 +277,13 @@ export class EarlyGateway {
       }
     };
     queueMicrotask(next);
+  }
+
+  private expire(eligible = !this.draining) {
+    if (!eligible || !this.subscriptionRuntime || !this.claim?.(true)) {
+      return this.fallback();
+    }
+    this.timeout = setTimeout(() => this.expire(true), 1_000);
   }
 
   private fallback() {
@@ -289,7 +310,8 @@ export class EarlyGateway {
     this.events = [];
     this.bytes = 0;
     this.subscription = undefined;
-    this.subscriptionRuntime?.resetGatewaySessionMessageSubscriptionCoordinator(this.client);
+    const requests = this.client.sessionMessageRequests;
+    this.subscriptionRuntime?.resetGatewaySessionMessageSubscriptionCoordinator(requests);
   }
 }
 
@@ -297,6 +319,7 @@ export function takeEarlyGatewaySubscription(
   client: GatewayBrowserClient,
   key: string,
   options: GatewaySessionMessageSubscriptionOptions,
+  isCurrent?: () => boolean,
 ): Promise<GatewaySessionMessageSubscription | null> | undefined {
-  return boots.get(client)?.takeSubscription(key, options);
+  return boots.get(client)?.takeSubscription(key, options, isCurrent);
 }

@@ -118,6 +118,10 @@ export class SessionReplyParts {
   readonly #requests = new Set<string>();
   #current?: { id: string; total: number; next: number; text: string };
 
+  get receivingId() {
+    return this.#current?.id;
+  }
+
   track(id: string) {
     this.#requests.add(id);
   }

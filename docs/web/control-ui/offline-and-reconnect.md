@@ -43,7 +43,7 @@ revoked pairing). **Retry** does not fix a sign-in failure or a required refresh
 | First automatic retry                                        | About 1 second                                        |
 | Later retries                                                | Up to 15 seconds apart, or longer if the Gateway asks |
 | Retries while the Gateway starts                             | Up to 8 seconds apart, or longer if the Gateway asks  |
-| Silent connection, nothing pending                           | Checked after about 60 seconds                        |
+| Visible browser tab, silent connection, nothing pending      | Check at about 18 seconds; retry at about 33 seconds  |
 | Silent connection, request pending                           | Checked after about 5 seconds                         |
 | Return to the tab, or wake from sleep of more than 3 seconds | Checked at once                                       |
 | Request with no reply or acceptance                          | Connection treated as failed after 60 seconds         |

@@ -32,6 +32,8 @@ function buildTranscriptMutationParams(sessionKey: string, agentId?: string | nu
   return { sessionKey: key, ...owner };
 }
 
+const sessionRequests = (client: GatewayBrowserClient) => client.sessionMessageRequests ?? client;
+
 type SubscriptionRuntime = typeof import("./session-message-subscriptions.runtime.ts");
 let subscriptionRuntime: SubscriptionRuntime | undefined;
 let subscriptionRuntimeLoading: Promise<SubscriptionRuntime> | undefined;
@@ -233,11 +235,11 @@ export function createSessionScopedOperations(host: SessionScopedOperationsHost)
       if (!isCurrent()) {
         throw new Error("Session message subscription completed on a replaced Gateway connection");
       }
-      const early = takeEarlyGatewaySubscription(client, normalizedKey, options);
+      const early = takeEarlyGatewaySubscription(client, normalizedKey, options, isCurrent);
       const subscription =
         (early ? await early : null) ??
         (await runtime
-          .getGatewaySessionMessageSubscriptionCoordinator(client, {
+          .getGatewaySessionMessageSubscriptionCoordinator(sessionRequests(client), {
             keysEquivalent: areUiSessionKeysEquivalent,
           })
           .acquire(normalizedKey, {
@@ -260,7 +262,8 @@ export function createSessionScopedOperations(host: SessionScopedOperationsHost)
     unsubscribeMessages,
     retireConnection: (previousClient: GatewayBrowserClient | null) => {
       if (previousClient) {
-        subscriptionRuntime?.resetGatewaySessionMessageSubscriptionCoordinator(previousClient);
+        const requests = sessionRequests(previousClient);
+        subscriptionRuntime?.resetGatewaySessionMessageSubscriptionCoordinator(requests);
       }
       ownedSubscriptions.clear();
       cleanupRetries.clear();

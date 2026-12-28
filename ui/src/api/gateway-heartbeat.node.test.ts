@@ -1,10 +1,16 @@
 /** @vitest-environment node */
+import { GatewayProtocolRequestTimeoutError } from "@openclaw/gateway-client/browser";
 import { assert, beforeEach, describe, expect, it, vi } from "vitest";
 import { missingScopeErrorShape } from "../../../packages/gateway-protocol/src/schema/error-codes.js";
+import * as harness from "../lib/sessions/session-capability.test-support.ts";
+import { getGatewaySessionMessageSubscriptionCoordinator as coordinator } from "../lib/sessions/session-message-subscriptions.runtime.ts";
+import { preloadSessionMessageSubscriptions } from "../lib/sessions/session-scoped-operations.ts";
 import {
   gatewayErrorFrame,
   gatewaySuccessFrame,
 } from "../test-helpers/gateway-frames.test-support.ts";
+import { holdReconnectReply } from "../test-helpers/reconnect-reply.ts";
+import { EarlyGateway } from "./gateway-boot.ts";
 import { startConnect, useHandshakeHarness } from "./gateway-handshake.test-support.ts";
 import {
   getLatestWebSocket,
@@ -25,8 +31,11 @@ async function connect(
   tickIntervalMs = 30_000,
   capabilities?: string[],
   methods = ["health"],
+  helloDelayMs = 0,
+  opening?: { ws: MockWebSocket; connectFrame: { id: string } },
 ) {
-  const { ws, connectFrame } = await startConnect(client, "heartbeat-challenge");
+  const { ws, connectFrame } = opening ?? (await startConnect(client, "heartbeat-challenge"));
+  await vi.advanceTimersByTimeAsync(helloDelayMs);
   ws.emitMessage(
     gatewaySuccessFrame(connectFrame.id, {
       type: "hello-ok",
@@ -46,11 +55,276 @@ function probes(ws: MockWebSocket): { id: string; method: string; params: unknow
     .filter((frame) => frame.method === "health" || frame.method === "health.ping");
 }
 
+const webchat = { clientName: "openclaw-control-ui" } as const;
+const cap = "session-reply-parts-v1";
+const subscribeMethod = "sessions.messages.subscribe";
+const openingHistory = { initialHistory: { limit: 20 } };
+const asError = (error: unknown) => error;
+const sentTimeout = { code: "CLIENT_TIMEOUT", requestSent: true };
+
+async function openChat(client: GatewayBrowserClient, delay?: number, ping = 0) {
+  const ws = await connect(client, 30_000, delay === undefined ? [] : [cap], undefined, delay);
+  if (ping) {
+    await vi.advanceTimersByTimeAsync(18_000 + ping);
+    ws.emitMessage(gatewaySuccessFrame(probes(ws)[0]!.id, {}));
+    await vi.advanceTimersByTimeAsync(Math.ceil(ping / 1000) * 1000 - ping);
+  }
+  return ws;
+}
+
+async function expectReplacement(ws: MockWebSocket) {
+  expect(ws.lastClose).toBeNull();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(ws.lastClose).toEqual({ code: 4000, reason: "inbound silence probe timeout" });
+  await vi.advanceTimersByTimeAsync(1);
+  expect(wsInstances).toHaveLength(2);
+}
+
+function startChat(client: GatewayBrowserClient, method: string) {
+  return method === "chat.send"
+    ? client.request(method, { idempotencyKey: "single" }, { timeoutMs: 300_000 }).catch(asError)
+    : coordinator(client.sessionMessageRequests).acquire("main", openingHistory).catch(asError);
+}
+
 describe("GatewayBrowserClient heartbeat recovery", () => {
+  const openings = ["established", "queued", "pipelined"];
+  const wakes = ["before", "before-dial", "zero", "early", "before-sleep-dial", "sleep"];
+  it.each([
+    ...openings.flatMap((mode) => ["fast", "slow", "ping"].map((link) => [mode, link])),
+    ...["cursor-delay", "adopted", "adopted-pong", "adopted-mixed"].map((mode) => [mode, "slow"]),
+    ["mixed", "slow"],
+    ...wakes.map((mode) => [`wake-${mode}`, "slow"]),
+    ...["ping", "wake-before", "wake-zero", "wake-early"].map((mode) => [mode, "send"]),
+  ])("bounds %s opening (%s)", async (admission, link) => {
+    const options = { ...webchat, onRequestTiming: vi.fn(), url: "wss://example.test" };
+    vi.stubGlobal("location", window.location);
+    vi.stubGlobal("document", Object.assign(new EventTarget(), document));
+    const adopted = admission.startsWith("adopted");
+    const boot = adopted && new EarlyGateway(options, "main", { limit: 20 }, location.href);
+    const client = boot ? boot.client : createClient(options);
+    const cursorCase = admission === "cursor-delay";
+    const cursor = admission === "pipelined" || cursorCase;
+    const startup = cursor || admission === "queued" ? { beforeHello: true as const } : undefined;
+    const send = link === "send";
+    const helloMs = cursorCase ? 10_040 : link === "slow" || send ? 2_400 : 30;
+    await preloadSessionMessageSubscriptions();
+    const initial = { phase: startup ? "reconnecting" : "connected" } as const;
+    const { gateway, publish } = harness.createGatewayHarness(client, undefined, { initial });
+    const sessions = harness.createTestSessionCapability(gateway);
+    const opening = startup ? await beginPipeline(client) : undefined;
+    const pingMs = admission === "ping" ? 4_951 : 0;
+    const ws = opening?.ws ?? (await openChat(client, pingMs ? undefined : helloMs, pingMs));
+    expect(boot && boot.adopt(options)).toBe(adopted && client);
+    vi.setSystemTime(Date.now() + (admission.includes("sleep") ? 16_000 : 0));
+    const wakeBefore = admission.startsWith("wake-before");
+    if (wakeBefore) {
+      client.checkInboundSilence(true);
+      await vi.advanceTimersByTimeAsync(admission === "wake-before" ? 1 : 500);
+    }
+    const dial = wsInstances.at(-1)!;
+    const query = cursor ? { initialHistory: { cursor: "history" } } : openingHistory;
+    const started = Date.now();
+    const timing = () => expect(options.onRequestTiming);
+    const history = send
+      ? startChat(client, "chat.send")
+      : sessions.subscribeMessages("main", query, startup).catch(asError);
+    if (opening) {
+      await vi.advanceTimersByTimeAsync(helloMs);
+      expect(ws.sent).toHaveLength(cursor ? 2 : 1);
+      await connect(client, 30_000, [cap], undefined, 0, opening);
+      holdReconnectReply(client);
+      publish(true);
+    }
+    const { id, method, params } = JSON.parse(ws.sent.at(-1)!);
+    expect(method).toBe(send ? "chat.send" : subscribeMethod);
+    expect(params.initialHistory).toEqual(send ? undefined : query.initialHistory);
+    const wake = admission.startsWith("wake");
+    const wakeDelay = admission === "wake-early" ? 999 : 0;
+    await vi.advanceTimersByTimeAsync(wake || cursorCase ? wakeDelay : 6_000);
+    if ((wake && !wakeBefore) || (cursor && link === "ping")) {
+      expect(probes(ws)).toHaveLength(0);
+      client.checkInboundSilence(true);
+    }
+    if (admission.endsWith("dial")) {
+      expect(dial).not.toBe(ws);
+      dial.emitMessage({ type: "event", event: "tick" });
+      await vi.advanceTimersByTimeAsync(500);
+      expect(ws.lastClose).toBeNull();
+    }
+    if (send) {
+      await vi.advanceTimersByTimeAsync(27_280 - (Date.now() - started));
+      expect(ws.lastClose).toBeNull();
+      await vi.advanceTimersByTimeAsync(5_719);
+      ws.emitMessage(gatewaySuccessFrame(id, { status: "started" }));
+      expect(await history).toEqual({ status: "started" });
+      await vi.advanceTimersByTimeAsync(30_000);
+    } else if (link === "fast") {
+      const ping = probes(ws)[0];
+      ws.emitMessage(ping ? gatewaySuccessFrame(ping.id, {}) : { type: "event", event: "tick" });
+      await vi.advanceTimersByTimeAsync(23_999);
+      timing().not.toHaveBeenCalledWith(expect.objectContaining({ id }));
+      await vi.advanceTimersByTimeAsync(1);
+      timing().toHaveBeenCalledWith(expect.objectContaining({ id, errorCode: "CLIENT_ABORTED" }));
+      expect(await history).toBeInstanceOf(GatewayProtocolRequestTimeoutError);
+      expect(await history).toMatchObject({ ...sentTimeout, timeoutMs: 30_000 });
+    } else {
+      if (link === "ping" || admission === "adopted-pong" || admission.endsWith("mixed")) {
+        await vi.advanceTimersByTimeAsync(link === "ping" ? 2_400 : 0);
+        ws.emitMessage(gatewaySuccessFrame(probes(ws)[0]!.id, {}));
+      }
+      const read = cursorCase || admission.endsWith("mixed");
+      const list = read && client.request("sessions.list", {}).catch(asError);
+      const startupId = list && JSON.parse(ws.sent.at(-1)!).id;
+      const queuedMs = admission === "queued" ? helloMs : 0;
+      const durationMs = cursorCase ? 35_540 : wake ? 36_500 : 36_000 + queuedMs;
+      await vi.advanceTimersByTimeAsync(durationMs - 5_500 - (Date.now() - started));
+      expect(ws.lastClose).toBeNull();
+      if (cursorCase) {
+        expect(Date.now() - started).toBe(30_040);
+        expect(probes(ws)).toHaveLength(2);
+      }
+      const initialHistory = { ok: true, payload: { messages: ["x".repeat(87_300)] } };
+      const payload = { key: "main", initialHistory };
+      const text = JSON.stringify(gatewaySuccessFrame(id, payload));
+      for (let offset = 0; offset < text.length; offset += 8192) {
+        await vi.advanceTimersByTimeAsync(500);
+        ws.emitMessage([cap, id, offset, text.length, text.slice(offset, offset + 8192)]);
+      }
+      expect(await history).toMatchObject(payload);
+      timing().toHaveBeenCalledWith(expect.objectContaining({ id, ok: true, durationMs }));
+      if (list) {
+        ws.emitMessage(gatewaySuccessFrame(startupId, {}));
+        await list;
+      }
+      await vi.advanceTimersByTimeAsync(25_000);
+    }
+    expect(ws.sent.filter((raw) => JSON.parse(raw).method === method)).toHaveLength(1);
+    expect(ws.lastClose).toBeNull();
+    expect(wsInstances.filter((s) => send || s.lastClose?.reason !== "wake check")).toHaveLength(1);
+    const owner = coordinator(client.sessionMessageRequests);
+    publish(false, null);
+    await expect(owner.acquire("main")).rejects.toThrow("replaced Gateway connection");
+    client.stop();
+  });
+
+  const offsets = [-2, -1, 4_000, 4_999, 5_001, 17_000, 17_001];
+  const joins = ["chat.send", subscribeMethod].flatMap((method) =>
+    [0, 8_000].flatMap((ping) => offsets.map((at) => [method, ping, at] as const)),
+  );
+  it.each(joins)("admits %s once with ping %i at %i ms", async (method, pingMs, at) => {
+    const client = createClient(webchat);
+    const ws = await openChat(client, 2_400, pingMs);
+    const before = probes(ws).length;
+    const earlier = client.request("sessions.list", {}, { timeoutMs: 60_000 }).catch(() => {});
+    const wakeAt = (offset: number) => at === offset && client.checkInboundSilence(true);
+    wakeAt(-1);
+    await vi.advanceTimersByTimeAsync(at < 0 ? at + 2 : at);
+    const started = at === -1 ? 1 : at < 5_000 ? 0 : at < 17_000 ? 1 : 2;
+    expect(probes(ws)).toHaveLength(before + started);
+    const first = startChat(client, method);
+    wakeAt(-2);
+    await vi.advanceTimersByTimeAsync(12_000);
+    const second = startChat(client, method === "chat.send" ? subscribeMethod : "chat.send");
+    await vi.advanceTimersByTimeAsync(at === 17_001 ? 21_998 : 20_999);
+    expect(probes(ws)).toHaveLength(before + 2);
+    await expectReplacement(ws);
+    await Promise.all([earlier, first, second]);
+  });
+
+  it.each(["ping", "send", "approval", "probing"])("resumes before %s", async (next) => {
+    const client = createClient(webchat);
+    const ws = await openChat(client, 2_400, 8_000);
+    const earlier = client.request("sessions.list", {});
+    const result = startChat(client, "chat.send");
+    const [id, chatId] = ws.sent.slice(-2).map((raw) => JSON.parse(raw).id);
+    await vi.advanceTimersByTimeAsync(24_000);
+    ws.emitMessage(gatewaySuccessFrame(id, {}));
+    expect(await earlier).toEqual({});
+    const approval = next === "approval" || next === "probing";
+    if (next === "probing") {
+      client.checkInboundSilence(true);
+    }
+    const method = approval ? subscribeMethod : "sessions.list";
+    const params = approval ? { key: "main", includeApprovals: true } : {};
+    const later =
+      next === "send"
+        ? startChat(client, "chat.send")
+        : client.request(method, params, approval ? { timeoutMs: 60_000 } : undefined);
+    const laterId = JSON.parse(ws.sent.at(-1)!).id;
+    const deadline = approval ? 58_000 : next === "send" ? 57_000 : 45_000;
+    await vi.advanceTimersByTimeAsync(deadline - 24_001);
+    if (next !== "send") {
+      await vi.advanceTimersByTimeAsync(1);
+      expect(ws.lastClose).toBeNull();
+      ws.emitMessage(gatewaySuccessFrame(probes(ws).at(-1)!.id, {}));
+      await vi.advanceTimersByTimeAsync(approval ? 1000 : 0);
+      ws.emitMessage(gatewaySuccessFrame(chatId, { status: "started" }));
+      ws.emitMessage(gatewaySuccessFrame(laterId, {}));
+      expect(await result).toEqual({ status: "started" });
+    } else {
+      await expectReplacement(ws);
+    }
+    await Promise.all([result, later]);
+  });
+
+  it.each([
+    ["idle", 30, 0, 33_000],
+    ["idle", 30, 8_000, 32_999],
+    ["chat.send", 30, 0, 20_000],
+    [subscribeMethod, 30, 0, 20_000],
+    ["sessions.list", 2_400, 0, 20_000],
+    ["chat.send", 2_400, 0, 33_000],
+    [subscribeMethod, 2_400, 0, 33_000],
+    ["chat.send", 30, 8_000, 33_999, "timeout"],
+    [subscribeMethod, 30, 8_000, 33_000, "timeout12"],
+    [subscribeMethod, 30, 8_000, 33_999, "abort"],
+    ["plain", 30, 0, 20_000],
+    ["plain", 2_400, 0, 20_000],
+  ] as const)(
+    "replaces a blackholed %s socket (hello %i ms, ping %i ms) at %i ms [case %#]",
+    async (scenario, delay, pingMs, deadline, early?: "abort" | "timeout" | "timeout12") => {
+      const method = scenario === "plain" ? subscribeMethod : scenario;
+      const onRequestTiming = vi.fn();
+      const client = createClient({ ...webchat, onRequestTiming });
+      const ws = await openChat(client, delay, pingMs);
+      const before = probes(ws).length;
+      await vi.advanceTimersByTimeAsync(pingMs ? 1 : 0);
+      const send = method === "chat.send";
+      const initialHistoryResponseWindow = scenario === subscribeMethod;
+      const scope = { key: "main", ...(initialHistoryResponseWindow ? openingHistory : {}) };
+      const params = send ? { idempotencyKey: "one-tap" } : method === subscribeMethod ? scope : {};
+      const timeoutMs = early === "timeout12" ? 12_000 : early ? 3_000 : send ? 300_000 : 30_000;
+      const abort = early === "abort" ? new AbortController() : undefined;
+      const options = { timeoutMs, signal: abort?.signal, initialHistoryResponseWindow };
+      const owner = early && initialHistoryResponseWindow ? client.sessionMessageRequests : client;
+      const pending = method !== "idle" && owner.request(method, params, options).catch(asError);
+      abort?.abort();
+      await vi.advanceTimersByTimeAsync(deadline - 1);
+      expect(probes(ws)).toHaveLength(before + 2);
+      if (early) {
+        const errorCode = abort ? "CLIENT_ABORTED" : "CLIENT_TIMEOUT";
+        const expected = { method, durationMs: abort ? 0 : timeoutMs, errorCode };
+        expect(onRequestTiming).toHaveBeenCalledWith(expect.objectContaining(expected));
+        expect(await pending).toMatchObject(abort ? expect.any(Error) : sentTimeout);
+      }
+      await expectReplacement(ws);
+      const replacement = await connect(client);
+      expect(client.connected).toBe(true);
+      expect(replacement).not.toBe(ws);
+      expect(replacement.sent.map((raw) => JSON.parse(raw).method)).toEqual(["connect"]);
+      await pending;
+      const calls = ws.sent.map((raw) => JSON.parse(raw).method).filter((m) => m !== "health.ping");
+      expect(calls).toEqual(method === "idle" ? ["connect"] : ["connect", method]);
+      client.stop();
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
   it.each([
     ["complete", 11, 2400, 0],
     ["retained cancel", 11, 2400, 0],
     ["stall", 4, 6000, 26000],
+    ["prior ping", 1, 6000, 47000],
     ["cancel", 4, 6000, 26000],
     ["unconfirmed", 3, 6000, 20000],
     ["absolute", 9, 6000, 60000],
@@ -62,10 +336,11 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     ["late reply after cancel", 2, 500, 60500],
     ["late reply after timeout", 2, 500, 60500],
   ] as const)("bounds subscription progress: %s", async (scenario, count, interval, deadline) => {
-    const cap = "session-reply-parts-v1";
     const onRequestTiming = vi.fn();
     const client = createClient({ clientName: "openclaw-control-ui", onRequestTiming });
-    const ws = await connect(client, 30_000, scenario === "unconfirmed" ? [] : [cap]);
+    const delay = scenario === "stall" || scenario === "absolute" ? 2_400 : 0;
+    const ping = scenario === "prior ping" ? 8_000 : 0;
+    const ws = await openChat(client, scenario === "unconfirmed" ? undefined : delay, ping);
     const received = vi.fn();
     const abort = new AbortController();
     const late = scenario.startsWith("late");
@@ -375,8 +650,7 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     },
   );
 
-  it("times a pipelined subscription from the send, without probing during the handshake", async () => {
-    const client = createClient();
+  async function beginPipeline(client: GatewayBrowserClient) {
     client.start();
     const ws = getLatestWebSocket();
     ws.emitOpen();
@@ -387,6 +661,12 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     });
     await client.connectSent;
     const connectFrame = JSON.parse(ws.sent.at(-1)!);
+    return { ws, connectFrame };
+  }
+
+  it("times a pipelined subscription from the send, without probing during the handshake", async () => {
+    const client = createClient();
+    const { ws, connectFrame } = await beginPipeline(client);
     const pending = client
       .request(
         "sessions.messages.subscribe",
