@@ -25,6 +25,7 @@ import { runOpenClawAgentWriteAdmission } from "../../state/openclaw-agent-write
 import {
   preparePendingInputRequest,
   matchRedeliveredVoiceTranscript,
+  restoreRedeliveredImageDescription,
   resolveCommittedPendingInputRequestHash,
   resolvePendingInputReplayRequest,
   matchesSessionPendingInputRequest,
@@ -80,7 +81,10 @@ import {
   parseSessionPendingInputMessage,
   projectPendingInputMedia,
 } from "./session-pending-input-value.js";
-import type { SessionPendingInputRow } from "./session-pending-input.types.js";
+import type {
+  SessionPendingInputRow,
+  SessionPendingInputWorkerFacts,
+} from "./session-pending-input.types.js";
 import type { PreparedSessionMentionInvitation } from "./session-sharing-authority.types.js";
 import {
   runWithSessionSourceScope,
@@ -147,6 +151,7 @@ function ownerReceipt(
     owner.messageJson,
     owner.redeliveredMedia,
     owner.omittedMediaFactIndexes,
+    owner.mediaTextProjection,
   );
   owner.requesterOrigin ??= decodeRequesterOrigin(message["__openclaw"]?.requesterOrigin);
   const receipt: SessionPendingInputReceipt = {
@@ -253,6 +258,7 @@ export function bindSessionPendingInputSources(
     ...first,
     redeliveredMedia: undefined,
     omittedMediaFactIndexes: undefined,
+    mediaTextProjection: undefined,
     assertCurrent: assertSessionPendingInputLifetimeCurrent.bind(undefined, first),
     preparePendingClaim: undefined,
     assertMentionInvitationCurrent: undefined,
@@ -535,6 +541,7 @@ async function stagePreparedPendingInput(
         : undefined;
     let redeliveredMedia: SessionPendingInputOwner["redeliveredMedia"];
     let omittedMediaFactIndexes: readonly number[] | undefined;
+    let mediaTextProjection: SessionPendingInputWorkerFacts["mediaTextProjection"];
     let reclaimedVoiceTranscript: string | undefined;
     if (
       options.reclaimCancelledSourceTurn &&
@@ -594,29 +601,49 @@ async function stagePreparedPendingInput(
     ) {
       const recovered = await options.recoverMedia();
       await assertCurrent();
-      const projected = preparePendingInputRequest({
-        message: projectPendingInputMedia(recovered.message, recovered.omittedFactIndexes),
-        runId: options.runId,
-      });
-      if (!isDeepStrictEqual(projected.stableMessage, stableMessage)) {
-        throw new Error("Recovered source media changes the visible input");
+      const candidates: {
+        message: PersistedUserTurnMessage;
+        mediaTextProjection?: SessionPendingInputWorkerFacts["mediaTextProjection"];
+      }[] = [{ message: recovered.message }];
+      const described = restoreRedeliveredImageDescription(
+        recovered.message,
+        recovered.omittedFactIndexes,
+        parseSessionPendingInputMessage(cancelledSourceTurn.message_json),
+      );
+      if (described) {
+        candidates.push(described);
       }
-      const exact = preparePendingInputRequest({
-        message: recovered.message,
-        runId: options.runId,
-      });
-      const verified = recovered.sourceMedia;
-      const hashes = [exact.requestHash];
-      if (verified && recovered.omittedFactIndexes.every((index) => verified.locations[index])) {
-        hashes.push(sourceTurnMediaRequestHash(recovered.message, verified.identities));
-        if (verified.legacyIdentities) {
-          hashes.push(sourceTurnMediaRequestHash(recovered.message, verified.legacyIdentities));
+      for (const candidate of candidates) {
+        const projected = preparePendingInputRequest({
+          message: projectPendingInputMedia(
+            candidate.message,
+            recovered.omittedFactIndexes,
+            candidate.mediaTextProjection,
+          ),
+          runId: options.runId,
+        });
+        if (!isDeepStrictEqual(projected.stableMessage, stableMessage)) {
+          throw new Error("Recovered source media changes the visible input");
         }
-      }
-      if (hashes.includes(cancelledSourceTurn.request_hash)) {
-        requestHash = cancelledSourceTurn.request_hash;
-        redeliveredMedia = verified?.locations;
-        omittedMediaFactIndexes = recovered.omittedFactIndexes;
+        const exact = preparePendingInputRequest({
+          message: candidate.message,
+          runId: options.runId,
+        });
+        const verified = recovered.sourceMedia;
+        const hashes = [exact.requestHash];
+        if (verified && recovered.omittedFactIndexes.every((index) => verified.locations[index])) {
+          hashes.push(sourceTurnMediaRequestHash(candidate.message, verified.identities));
+          if (verified.legacyIdentities) {
+            hashes.push(sourceTurnMediaRequestHash(candidate.message, verified.legacyIdentities));
+          }
+        }
+        if (hashes.includes(cancelledSourceTurn.request_hash)) {
+          requestHash = cancelledSourceTurn.request_hash;
+          redeliveredMedia = verified?.locations;
+          omittedMediaFactIndexes = recovered.omittedFactIndexes;
+          mediaTextProjection = candidate.mediaTextProjection;
+          break;
+        }
       }
     }
     const reclaimsCancelledSourceTurn = cancelledSourceTurn?.request_hash === requestHash;
@@ -923,6 +950,7 @@ async function stagePreparedPendingInput(
               messageJson: staged.message_json,
               redeliveredMedia,
               omittedMediaFactIndexes,
+              mediaTextProjection,
               assertCurrent: () => {
                 store.assertCurrent();
                 assertAdmittedCurrent();

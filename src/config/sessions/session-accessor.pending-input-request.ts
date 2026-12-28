@@ -1,8 +1,13 @@
+import { isDeepStrictEqual } from "node:util";
 import { sha256Hex } from "@openclaw/normalization-core/node-crypto";
 import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
 import { stableStringify } from "@openclaw/normalization-core/stable-stringify";
-import { formatAudioTranscriptForDisplay } from "../../../packages/media-understanding-common/src/format.js";
+import {
+  formatAudioTranscriptForDisplay,
+  isSingleImageDescriptionBody,
+} from "../../../packages/media-understanding-common/src/format.js";
 import { MAX_PAYLOAD_BYTES } from "../../gateway/payload-limits.js";
+import { isImageMediaFact } from "../../media/media-facts.js";
 import type { PersistedUserTurnMessage } from "../../sessions/user-turn-input.types.js";
 import {
   prepareUserTurnTranscriptAnnotation,
@@ -81,6 +86,38 @@ export function matchRedeliveredVoiceTranscript(
     sourceTurnMediaRequestHash({ ...message, content: accepted }, identities) === acceptedHash
     ? original
     : undefined;
+}
+
+export function restoreRedeliveredImageDescription(
+  message: PersistedUserTurnMessage,
+  omittedFactIndexes: readonly number[],
+  accepted: PersistedUserTurnMessage,
+):
+  | { message: PersistedUserTurnMessage; mediaTextProjection: { source: string; visible: string } }
+  | undefined {
+  const media = message["__openclaw"]?.media;
+  const layout = accepted["__openclaw"]?.mediaImageLayout;
+  if (
+    !Array.isArray(media) ||
+    media.length !== 1 ||
+    !isImageMediaFact(media[0]) ||
+    media[0].hydrationSuppressed === true ||
+    !isDeepStrictEqual(omittedFactIndexes, [0]) ||
+    !isDeepStrictEqual(layout, { slots: [], suppressedFactIndexes: [0] }) ||
+    typeof message.content !== "string" ||
+    typeof accepted.content !== "string" ||
+    !isSingleImageDescriptionBody(accepted.content, message.content)
+  ) {
+    return undefined;
+  }
+  return {
+    message: {
+      ...message,
+      content: accepted.content,
+      __openclaw: { ...message["__openclaw"], mediaImageLayout: layout },
+    },
+    mediaTextProjection: { source: accepted.content, visible: message.content },
+  };
 }
 
 function matchAcceptedPendingInputMessage(

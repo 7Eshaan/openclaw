@@ -313,6 +313,7 @@ export function projectLivePendingInputMedia(
     row.message_json,
     owner.redeliveredMedia,
     owner.omittedMediaFactIndexes,
+    owner.mediaTextProjection,
   );
   return { ...row, message_json: JSON.stringify(message) };
 }
@@ -763,6 +764,7 @@ export function resolveSessionPendingInputAppend(
     row?.message_json ?? owner.messageJson,
     owner.redeliveredMedia,
     owner.omittedMediaFactIndexes,
+    owner.mediaTextProjection,
   );
   const requesterSettleRecovery =
     row?.origin_source_json &&

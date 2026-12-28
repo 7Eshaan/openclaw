@@ -25,6 +25,7 @@ export function parseSessionPendingInputMessage(
   messageJson: string,
   locations?: SessionPendingInputWorkerFacts["redeliveredMedia"],
   omittedFactIndexes?: readonly number[],
+  textProjection?: SessionPendingInputWorkerFacts["mediaTextProjection"],
 ): PersistedUserTurnMessage {
   const value: unknown = JSON.parse(messageJson);
   if (asOptionalRecord(value)?.role !== "user") {
@@ -57,12 +58,17 @@ export function parseSessionPendingInputMessage(
     }
   }
   // SAFETY: only typed admission writes this JSON; parsing preserves its canonical message shape.
-  return projectPendingInputMedia(value as PersistedUserTurnMessage, omittedFactIndexes);
+  return projectPendingInputMedia(
+    value as PersistedUserTurnMessage,
+    omittedFactIndexes,
+    textProjection,
+  );
 }
 
 export function projectPendingInputMedia(
   message: PersistedUserTurnMessage,
   omittedFactIndexes: readonly number[] | undefined,
+  textProjection?: SessionPendingInputWorkerFacts["mediaTextProjection"],
 ): PersistedUserTurnMessage {
   if (!omittedFactIndexes?.length) {
     return message;
@@ -75,6 +81,9 @@ export function projectPendingInputMedia(
     )
   ) {
     throw new Error("Pending input media projection does not match its accepted facts");
+  }
+  if (textProjection && message.content !== textProjection.source) {
+    throw new Error("Pending input text projection does not match its accepted content");
   }
   const omitted = new Set(omittedFactIndexes);
   const kept = new Map<number, number>();
@@ -97,7 +106,11 @@ export function projectPendingInputMedia(
     metadata.mediaImageLayout = layout;
   }
   const { __openclaw: _metadata, ...rest } = message;
-  return { ...rest, ...(Object.keys(metadata).length ? { __openclaw: metadata } : {}) };
+  return {
+    ...rest,
+    ...(textProjection ? { content: textProjection.visible } : {}),
+    ...(Object.keys(metadata).length ? { __openclaw: metadata } : {}),
+  };
 }
 
 export function projectSessionPendingInputCustody(

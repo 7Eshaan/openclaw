@@ -823,14 +823,71 @@ describe("runPreparedReply media-only handling", () => {
     resetSystemEventsForTest();
   });
 
-  describe("workspace-only hidden media recovery", () => {
+  describe("prepared hidden media recovery", () => {
     const replay = usePendingInputRedeliveryFixture();
-    it.each([false, true])(
-      "recovers withheld media through admitted staging (workspaceOnly=%s)",
-      async (workspaceOnly) => {
+    it.each([
+      { name: "host image" },
+      { name: "workspace image", workspaceOnly: true },
+      { name: "described host image", described: true, repeatFailure: true },
+      { name: "described workspace image", described: true, workspaceOnly: true },
+      {
+        name: "authored inline lookalikes",
+        described: true,
+        raw: "Keep [Image] and Description: literal. Describe this photo.",
+      },
+      {
+        name: "changed caption",
+        described: true,
+        visible: "Describe a different photo",
+        conflict: true,
+      },
+      {
+        name: "authored description delimiter",
+        described: true,
+        raw: "Describe this photo\nDescription:\nAuthored suffix",
+        visible: "Describe this photo",
+        conflict: true,
+      },
+      {
+        name: "description delimiter consumed as caption",
+        described: true,
+        detail: "A cobalt grid\nDescription:\nAn amber stripe",
+        visible: "Describe this photo\nDescription:\nA cobalt grid",
+        conflict: true,
+      },
+      {
+        name: "authored full image lookalike",
+        described: true,
+        raw: "[Image]\nUser text:\nAuthored prose\nDescription:\nAlso authored",
+        conflict: true,
+      },
+      { name: "hook-modified description", described: true, hookChanged: true, conflict: true },
+      {
+        name: "explicit suppression with authored image section",
+        hydrationSuppressed: true,
+        raw: "[Image]\nUser text:\nDescribe this photo\nDescription:\nAuthored detail",
+        visible: "Describe this photo",
+        conflict: true,
+      },
+    ])(
+      "preserves hidden media recovery identity: $name",
+      async ({
+        workspaceOnly = false,
+        described = false,
+        repeatFailure = false,
+        raw = "Describe this photo",
+        visible: visibleText = raw,
+        detail = "A cobalt checkerboard crosses one amber stripe.",
+        conflict = false,
+        hookChanged = false,
+        hydrationSuppressed = false,
+      }) => {
         const path = await import("node:path");
         const { saveMediaBuffer } = await import("../../media/store.js");
         const staging = await import("./stage-reply-media.js");
+        const { applyMediaUnderstanding } = await import("../../media-understanding/apply.js");
+        const runner = await import("../../media-understanding/runner.js");
+        const harness = await import("../../agents/harness/hook-helpers.js");
         const { settleUserTurnPendingInput } =
           await import("../../sessions/user-turn-transcript-processing.js");
         const { closeOpenClawAgentDatabasesAsync, closeOpenClawAgentDatabasesForTest } =
@@ -846,7 +903,6 @@ describe("runPreparedReply media-only handling", () => {
         loadSessionEntryMock.mockReturnValue(entry);
         setRuntimeConfigSnapshot(cfg);
         await upsertSessionEntryCore(scope, entry);
-        const raw = "Describe this photo";
         const bytes = Buffer.from(
           "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mP8/x8AAwMCAO+j5S8AAAAASUVORK5CYII=",
           "base64",
@@ -854,11 +910,12 @@ describe("runPreparedReply media-only handling", () => {
         const context = (
           media: NonNullable<ReplyRunParams["ctx"]["media"]>,
           id = "42",
+          caption = raw,
         ): ReplyRunParams["ctx"] => ({
-          Body: raw,
-          BodyForAgent: raw,
-          RawBody: raw,
-          CommandBody: raw,
+          Body: caption,
+          BodyForAgent: caption,
+          RawBody: caption,
+          CommandBody: caption,
           Provider: "whatsapp",
           Surface: "whatsapp",
           OriginatingChannel: "whatsapp",
@@ -888,10 +945,34 @@ describe("runPreparedReply media-only handling", () => {
             url: saved.path,
             contentType: "image/png",
             kind: "image" as const,
+            ...(hydrationSuppressed ? { hydrationSuppressed: true } : {}),
           };
         };
         const previousAttachments = vi.mocked(resolveAgentTurnAttachments).getMockImplementation();
         const previousRun = vi.mocked(runReplyAgent).getMockImplementation();
+        const hook = vi.mocked(harness.runAgentHarnessBeforeMessageWriteHook);
+        const previousHook = hook.getMockImplementation();
+        if (hookChanged) {
+          hook.mockImplementationOnce(({ message }) =>
+            message.role === "user" ? { ...message, content: "HOOK_APPROVED_TEXT" } : message,
+          );
+        }
+        const understanding = vi
+          .spyOn(runner, "runCapability")
+          .mockImplementation(async ({ capability }) => ({
+            decision: { capability, outcome: "success", attachments: [] },
+            outputs:
+              capability === "image"
+                ? [
+                    {
+                      kind: "image.description",
+                      attachmentIndex: 0,
+                      provider: "fixture",
+                      text: detail,
+                    },
+                  ]
+                : [],
+          }));
         vi.mocked(resolveAgentTurnAttachments).mockResolvedValue({
           attachments: [{ data: bytes.toString("base64"), mediaType: "image/png" }],
           attachmentIndexes: [0],
@@ -955,7 +1036,7 @@ describe("runPreparedReply media-only handling", () => {
           try {
             await runPrepared({
               ctx,
-              sessionCtx: { ...ctx, BodyStripped: raw },
+              sessionCtx: { ...ctx, BodyStripped: ctx.agentText ?? ctx.Body },
               cfg,
               sessionKey: scope.sessionKey,
               sessionId: replay.sessionId,
@@ -974,6 +1055,9 @@ describe("runPreparedReply media-only handling", () => {
         const stage = vi.spyOn(staging, "stageReplyMedia");
         try {
           const original = context([await download()]);
+          if (described) {
+            await applyMediaUnderstanding({ ctx: original, cfg });
+          }
           await staging.stageReplyMedia({
             run: undefined,
             ctx: original,
@@ -993,13 +1077,59 @@ describe("runPreparedReply media-only handling", () => {
           expect(String(first.failure)).toContain("UNIQUE constraint failed");
           const accepted = replay.storedRow();
           expect(accepted).toMatchObject({ state: "cancelled", consumed_event_id: null });
+          if (described) {
+            expect(first.saved?.content).toBe(
+              hookChanged
+                ? "HOOK_APPROVED_TEXT"
+                : `[Image]\nUser text:\n${raw}\nDescription:\n${detail}`,
+            );
+            expect(first.saved?.["__openclaw"]?.mediaImageLayout).toEqual({
+              slots: [],
+              suppressedFactIndexes: [0],
+            });
+          }
+          const understandingCalls = understanding.mock.calls.length;
+          const hookCalls = hook.mock.calls.length;
           await closeOpenClawAgentDatabasesAsync();
           closeOpenClawAgentDatabasesForTest();
           expect(replay.storedRow()).toEqual(accepted);
           const fresh = await download();
           const recover = vi.fn(() => [fresh]);
-          const visible = context([]);
+          const visible = context([], "42", visibleText);
+          if (repeatFailure) {
+            const failed = await prepare(visible, "failed-retry", true, recover);
+            expect(failed.error).toBeUndefined();
+            expect(String(failed.failure)).toContain("UNIQUE constraint failed");
+            expect(failed.saved?.content).toBe(raw);
+            expect(failed.saved).not.toHaveProperty("__openclaw.media");
+            expect(replay.storedRow()).toMatchObject({
+              request_hash: accepted?.request_hash,
+              message_json: accepted?.message_json,
+              state: "cancelled",
+              consumed_event_id: null,
+            });
+            await closeOpenClawAgentDatabasesAsync();
+            closeOpenClawAgentDatabasesForTest();
+            recover.mockReturnValue([await download()]);
+          }
           const restored = await prepare(visible, "workspace-retry", false, recover);
+          expect(understanding).toHaveBeenCalledTimes(understandingCalls);
+          expect(hook).toHaveBeenCalledTimes(hookCalls);
+          if (conflict) {
+            expect(String(restored.error)).toContain("Pending input idempotency key conflicts");
+            expect(replay.storedRow()).toEqual(accepted);
+            const freshHidden = await prepare(
+              context([], "new-question"),
+              "fresh-hidden",
+              false,
+              recover,
+            );
+            expect(freshHidden.error).toBeUndefined();
+            expect(freshHidden.saved?.content).toBe(raw);
+            expect(freshHidden.saved).not.toHaveProperty("__openclaw.media");
+            expect(recover).toHaveBeenCalledTimes(repeatFailure ? 2 : 1);
+            return;
+          }
           expect(restored.error).toBeUndefined();
           expect(restored.staged).toBe(true);
           expect(restored.appended).toBe(true);
@@ -1009,11 +1139,15 @@ describe("runPreparedReply media-only handling", () => {
           expect(restored.images ?? []).toEqual([]);
           expect(restored.media ?? []).toEqual([]);
           expect(restored.prompt).not.toContain("[media attached:");
+          if (described) {
+            expect(restored.prompt).not.toContain(detail);
+          }
+          expect(restored.prompt).toContain(raw);
           expect(visible.media).toEqual([]);
-          expect(recover).toHaveBeenCalledOnce();
+          expect(recover).toHaveBeenCalledTimes(repeatFailure ? 2 : 1);
           const stagedCalls = stage.mock.calls.length;
           if (workspaceOnly) {
-            expect(stagedCalls).toBe(2);
+            expect(stagedCalls).toBe(repeatFailure ? 3 : 2);
             const staged = stage.mock.calls[1]?.[0].ctx.media?.[0];
             expect(staged?.workspaceDir).toBe(workspaceDir);
             expect(staged?.path).not.toBe(original.media?.[0]?.path);
@@ -1025,6 +1159,7 @@ describe("runPreparedReply media-only handling", () => {
           expect(duplicate.error).toBeUndefined();
           expect(duplicate.appended).toBe(false);
           expect(duplicate.messageId).toBe(restored.messageId);
+          expect(hook).toHaveBeenCalledTimes(hookCalls + 1);
           const freshHidden = await prepare(
             context([], "new-question"),
             "fresh-hidden",
@@ -1034,9 +1169,17 @@ describe("runPreparedReply media-only handling", () => {
           expect(freshHidden.error).toBeUndefined();
           expect(freshHidden.appended).toBe(true);
           expect(freshHidden.saved).not.toHaveProperty("__openclaw.media");
+          expect(freshHidden.saved?.content).toBe(raw);
+          expect(understanding).toHaveBeenCalledTimes(understandingCalls);
+          expect(hook).toHaveBeenCalledTimes(hookCalls + 2);
           expect(stage).toHaveBeenCalledTimes(stagedCalls);
-          expect(recover).toHaveBeenCalledOnce();
+          expect(recover).toHaveBeenCalledTimes(repeatFailure ? 2 : 1);
         } finally {
+          understanding.mockRestore();
+          hook.mockReset();
+          if (previousHook) {
+            hook.mockImplementation(previousHook);
+          }
           stage.mockRestore();
           vi.mocked(resolveAgentTurnAttachments).mockReset();
           if (previousAttachments) {

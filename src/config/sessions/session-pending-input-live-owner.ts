@@ -22,6 +22,7 @@ export function bindPendingInputMentionInvitation(
       owner.messageJson,
       owner.redeliveredMedia,
       owner.omittedMediaFactIndexes,
+      owner.mediaTextProjection,
     ),
   );
   if (prepared) {
@@ -69,6 +70,7 @@ export function copySessionPendingInputWorkerFacts(
     messageJson: owner.messageJson,
     redeliveredMedia: owner.redeliveredMedia,
     omittedMediaFactIndexes: owner.omittedMediaFactIndexes,
+    mediaTextProjection: owner.mediaTextProjection,
     mentionInvitation: owner.mentionInvitation,
     preparedAuthority:
       owner.authority || owner.sources?.some((source) => source.authority) ? true : undefined,
