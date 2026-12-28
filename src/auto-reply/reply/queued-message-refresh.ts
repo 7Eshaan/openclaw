@@ -112,6 +112,10 @@ export function bindQueuedMessageRefresh(
   };
 }
 
+function belongsToQuotedSource(fact: MediaFact, messageId: string): boolean {
+  return fact.source === "quote" && (fact.messageId === undefined || fact.messageId === messageId);
+}
+
 function omitQuotedMedia(
   media: readonly MediaFact[],
   layout: UserTurnInput["mediaImageLayout"],
@@ -120,7 +124,7 @@ function omitQuotedMedia(
 ) {
   const kept = new Map<number, number>();
   const remaining = media.filter((fact, index) => {
-    if (fact.source === "quote" && fact.messageId === messageId) {
+    if (belongsToQuotedSource(fact, messageId)) {
       return false;
     }
     kept.set(index, kept.size);
@@ -187,7 +191,7 @@ export function bindQueuedQuotedMediaRefresh(
       snapshot?.body === null
         ? new Set(
             params.media.flatMap((fact, index) =>
-              fact.source === "quote" && fact.messageId === snapshot.messageId ? [index] : [],
+              belongsToQuotedSource(fact, snapshot.messageId) ? [index] : [],
             ),
           )
         : undefined;
@@ -211,7 +215,7 @@ export function bindQueuedQuotedMediaRefresh(
       params.input.mediaImageLayout = persisted.mediaImageLayout;
       const note = buildInboundMediaNoteProjection({
         media: params.mediaNote.media.filter(
-          (fact) => fact.source !== "quote" || fact.messageId !== snapshot.messageId,
+          (fact) => !belongsToQuotedSource(fact, snapshot.messageId),
         ),
       }).text;
       const replaceNote = (text: string) => {
