@@ -175,7 +175,7 @@ type Deadline = (receiving?: boolean) => void;
 type ReplyWatch = WatchTime & { chat?: WatchTime; kind?: "send" | "history"; window?: Deadline };
 type SilenceProbe = {
   idle: boolean;
-  calibrated?: number;
+  span: number;
   recovery?: number | "reading";
   started: WatchTime;
   confirmAfterMs: number | null;
@@ -199,7 +199,7 @@ export class GatewayBrowserClient {
   #lastInboundActivityAt: WatchTime & { pipeline?: ReplyWatch; defer?: boolean } = watchTime();
   #silenceCheckedAt = watchTime();
   #silentSendAt: (WatchTime & { chatSent?: WatchTime; first?: "chat" | WatchTime }) | null = null;
-  extendedChatWait = false;
+  #slowChat = false;
   readonly #unrepeatable = new Set<Promise<unknown>>();
   readonly #awaitingReply = new Map<string, ReplyWatch>();
   #firstReplyTimer?: ReturnType<typeof setTimeout>;
@@ -438,7 +438,7 @@ export class GatewayBrowserClient {
         if (phase === "request-sent") {
           this.#connectDispatch.resolve(true);
         } else if (phase === "hello") {
-          this.extendedChatWait = phaseDurationMs >= SLOW_CHAT_RTT_MS;
+          this.#slowChat = phaseDurationMs >= SLOW_CHAT_RTT_MS;
         }
       },
       onCallbackError: (label, error) => console.error(`[gateway] ${label} handler error:`, error),
@@ -774,9 +774,10 @@ export class GatewayBrowserClient {
     }
     let probe = this.#inboundSilenceProbe;
     if (probe && elapsedMs(probe.started, now) >= probe.expiresAfterMs) {
-      const measured = elapsedMs(probe.started, now) < (probe.calibrated ?? 0);
-      const grants = [...this.#awaitingReply.values()].filter((r) => r.chat);
-      if (measured && grants.length && grants.every((r) => r.kind === "send" && r.chat === epoch)) {
+      const live = [...this.#awaitingReply.values()].filter((r) => r.chat);
+      const end = live[0] ? elapsedMs(live[0], this.#lastInboundActivityAt) + probe.span : Infinity;
+      const fits = end < FIRST_REPLY_TIMEOUT_MS && live.every((r) => r.kind === "send");
+      if (fits && probe.span >= CHAT_WAIT_MS && elapsedMs(probe.started, now) < probe.span) {
         return;
       }
       if (!wake) {
@@ -808,12 +809,12 @@ export class GatewayBrowserClient {
       }
       const timeoutMs = Math.max(
         INBOUND_SILENCE_PROBE_TIMEOUT_MS,
-        Math.min(this.#maxInboundSilenceMs, idle ? 0 : 3 * this.#lastProbeRoundTripMs),
+        Math.min(this.#maxInboundSilenceMs, idle && !rpc ? 0 : 3 * this.#lastProbeRoundTripMs),
       );
       const confirmAfterMs = Math.ceil(timeoutMs / 2);
       probe = {
         idle: Boolean(idle && !rpc && !epoch),
-        calibrated: calibrated && (epoch || !rpc) ? confirmAfterMs + timeoutMs : undefined,
+        span: calibrated ? confirmAfterMs + timeoutMs : 0,
         started: now,
         confirmAfterMs,
         expiresAfterMs: confirmAfterMs + timeoutMs,
@@ -837,7 +838,6 @@ export class GatewayBrowserClient {
         const warm = rpc && rpc === this.#lastInboundActivityAt.pipeline;
         const left = warm ? Math.max(remaining, DEFAULT_TIMEOUT_MS - silence) : remaining;
         const capMs = Math.min(probe.expiresAfterMs, CHAT_WAIT_MS - UNANSWERED_REQUEST_SILENCE_MS);
-        const slowSend = rpc?.kind === "send" && probe.expiresAfterMs >= CHAT_WAIT_MS;
         if (slept || (wake && epoch && left > 0)) {
           const cap = left + 2 * INBOUND_SILENCE_CHECK_INTERVAL_MS;
           const grace = this.#unrepeatable.size || left > 0 ? 2 * WAKE_REPLY_GRACE_MS : dial;
@@ -846,12 +846,12 @@ export class GatewayBrowserClient {
           probe.recovery = cap > 0 ? Math.min(read, cap) : read;
         } else if (epoch) {
           probe.expiresAfterMs = rpc ? Math.max(1, left) : capMs;
-        } else if (!slowSend || age + probe.expiresAfterMs >= FIRST_REPLY_TIMEOUT_MS) {
+        } else {
           const normal = Math.min(probe.expiresAfterMs, 35_000 - WAKE_REPLY_GRACE_MS - silence);
           probe.expiresAfterMs = Math.max(normal, left + INBOUND_SILENCE_CHECK_INTERVAL_MS);
         }
       }
-      const slowIdle = idle && this.extendedChatWait;
+      const slowIdle = idle && !rpc && this.#slowChat;
       probe.confirmAfterMs = Math.min(slowIdle ? 1_000 : confirmAfterMs, probe.expiresAfterMs / 2);
     }
     const hello = this.#connectionHello;
@@ -945,8 +945,8 @@ export class GatewayBrowserClient {
     if (elapsedMs(probe.started, now) <= probe.expiresAfterMs) {
       now.defer = true;
       this.#lastProbeRoundTripMs = elapsedMs(sent, now);
-      this.extendedChatWait = this.#lastProbeRoundTripMs >= SLOW_CHAT_RTT_MS;
-      void (this.extendedChatWait && this.#awaitingReply.forEach((wait) => wait.window?.(true)));
+      this.#slowChat = this.#lastProbeRoundTripMs >= SLOW_CHAT_RTT_MS;
+      void (this.#slowChat && this.#awaitingReply.forEach((wait) => wait.window?.(true)));
     }
     queueMicrotask(() => probe.abort.abort());
   }
@@ -969,7 +969,7 @@ export class GatewayBrowserClient {
     this.#silentSendAt = null;
     clearTimeout(this.#firstReplyTimer);
     this.#awaitingReply.clear();
-    this.extendedChatWait = false;
+    this.#slowChat = false;
     this.#lastProbeRoundTripMs = 0;
     this.#maxInboundSilenceMs = null;
   }
@@ -1104,7 +1104,7 @@ export class GatewayBrowserClient {
         timeoutMs: FIRST_REPLY_TIMEOUT_MS,
         signal: deadline.signal,
         historyWindow: (receiving) =>
-          receiving || this.extendedChatWait
+          receiving || this.#slowChat
             ? clearTimeout(timer)
             : this.#connectionHello && (timer ??= setTimeout(expire, DEFAULT_TIMEOUT_MS)),
       });
@@ -1176,7 +1176,7 @@ export class GatewayBrowserClient {
           if (this.#replyParts && chat) {
             const window = options?.historyWindow;
             const kind = !this.hello || window ? "history" : body?.sessionKey ? "send" : undefined;
-            const granted = this.extendedChatWait ? now : kind && (first === "chat" ? now : first);
+            const granted = this.#slowChat ? now : kind && (first === "chat" ? now : first);
             const held =
               this.#lastInboundActivityAt.pipeline?.chat ??
               (probe?.recovery
