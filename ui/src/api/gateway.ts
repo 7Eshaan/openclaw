@@ -839,7 +839,7 @@ export class GatewayBrowserClient {
           probe.expiresAfterMs = Math.max(normal, left + INBOUND_SILENCE_CHECK_INTERVAL_MS);
         }
       }
-      const slowIdle = idle && this.#lastProbeRoundTripMs >= timeoutMs;
+      const slowIdle = idle && this.#lastProbeRoundTripMs >= SLOW_CHAT_RTT_MS;
       probe.confirmAfterMs = Math.min(slowIdle ? 1_000 : confirmAfterMs, probe.expiresAfterMs / 2);
     }
     const hello = this.#connectionHello;
