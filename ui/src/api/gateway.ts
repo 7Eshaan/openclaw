@@ -85,7 +85,7 @@ const BROWSER_WEBSOCKET_CLOSE_CODE = 1006;
 const INBOUND_SILENCE_CHECK_INTERVAL_MS = 1_000;
 const UNANSWERED_REQUEST_SILENCE_MS = 5_000;
 const INBOUND_SILENCE_PROBE_TIMEOUT_MS = 10_000;
-const SLOW_CHAT_RTT_MS = 2_000;
+const SLOW_RTT_MS = 2_000;
 const CHAT_WAIT_MS = 33_000;
 const WAKE_REPLY_GRACE_MS = 500;
 const WAKE_DIAL_TIMEOUT_MS = 1_500;
@@ -172,7 +172,6 @@ function elapsedMs(start: WatchTime, now = watchTime()) {
 }
 
 type Deadline = (arm?: boolean) => void;
-type FirstRequest = "chat" | "long" | WatchTime;
 type ReplyWatch = WatchTime & { chat?: WatchTime; kind?: "send" | "history"; window?: Deadline };
 type SilenceProbe = {
   idle: boolean;
@@ -199,7 +198,7 @@ export class GatewayBrowserClient {
   #replyParts?: SessionReplyParts;
   #lastInboundActivityAt: WatchTime & { pipeline?: ReplyWatch; defer?: boolean } = watchTime();
   #silenceCheckedAt = watchTime();
-  #silentSendAt: (WatchTime & { chatSent?: WatchTime; first?: FirstRequest }) | null = null;
+  #silentSendAt: (WatchTime & { chatSent?: WatchTime; first?: true | WatchTime }) | null = null;
   #slowChat = false;
   readonly #unrepeatable = new Set<Promise<unknown>>();
   readonly #awaitingReply = new Map<string, ReplyWatch>();
@@ -429,8 +428,13 @@ export class GatewayBrowserClient {
         }
       },
       onRequestTiming: (timing) => {
-        this.#lastInboundActivityAt.defer ||= timing.ok && timing.durationMs >= SLOW_CHAT_RTT_MS;
-        delete this.#awaitingReply.get(timing.id)?.chat;
+        this.#lastInboundActivityAt.defer ||= timing.ok && timing.durationMs >= SLOW_RTT_MS;
+        const waiting = this.#awaitingReply.get(timing.id);
+        delete waiting?.chat;
+        const aborted = timing.errorCode === "CLIENT_ABORTED" && waiting && !waiting.window;
+        if (aborted && this.#replyParts && this.#replyParts.receivingId() !== timing.id) {
+          void (this.#awaitingReply.delete(timing.id) && this.#armFirstReplyTimer());
+        }
         this.#replyParts?.retire(timing.id);
         this.#opts.onRequestTiming?.(timing);
       },
@@ -439,7 +443,7 @@ export class GatewayBrowserClient {
         if (phase === "request-sent") {
           this.#connectDispatch.resolve(true);
         } else if (phase === "hello") {
-          this.#slowChat = phaseDurationMs >= SLOW_CHAT_RTT_MS;
+          this.#slowChat = phaseDurationMs >= SLOW_RTT_MS;
         }
       },
       onCallbackError: (label, error) => console.error(`[gateway] ${label} handler error:`, error),
@@ -748,7 +752,7 @@ export class GatewayBrowserClient {
       void ((expired || (reset && this.#chatGrant())) && delete this.#silentSendAt?.chatSent);
       this.#clearInboundSilenceProbe();
     }
-    return { slept, calibrated: !chat && !slept && this.#lastProbeRoundTripMs >= SLOW_CHAT_RTT_MS };
+    return slept;
   }
 
   checkInboundSilence(wake?: boolean): void {
@@ -768,19 +772,19 @@ export class GatewayBrowserClient {
     }
     const epoch = this.#silentSendAt?.chatSent ?? this.#lastInboundActivityAt.pipeline?.chat;
     const dial = this.#inboundSilenceProbe ? WAKE_DIAL_TIMEOUT_MS : UNANSWERED_REQUEST_SILENCE_MS;
-    const { slept, calibrated = true } = wake ? this.#checkSleepGap(now, false, epoch) : {};
+    const slept = wake && this.#checkSleepGap(now, false, epoch);
     if (this.#firstReplyTimer === undefined && this.#awaitingReply.size > 0) {
       this.forceReconnect("gateway first reply timeout");
       return;
     }
     let probe = this.#inboundSilenceProbe;
-    if (probe && elapsedMs(probe.started, now) >= probe.expiresAfterMs) {
-      const pending = [...this.#awaitingReply.values()];
-      const rpc = pending.find((r) => r.chat);
-      const fits = pending.some((r) => r.chat && r.kind !== "send")
-        ? rpc?.kind === "send" && this.#silentSendAt?.first !== "long"
-        : rpc && elapsedMs(rpc, this.#lastInboundActivityAt) + probe.span < FIRST_REPLY_TIMEOUT_MS;
-      if (probe.span >= CHAT_WAIT_MS && fits && elapsedMs(probe.started, now) < probe.span) {
+    const silence = elapsedMs(this.#lastInboundActivityAt, now);
+    const expired = this.#replyParts && !this.#awaitingReply.size && silence >= 34_000;
+    if (probe && (expired || elapsedMs(probe.started, now) >= probe.expiresAfterMs)) {
+      const active = [...this.#awaitingReply.values()].filter((r) => r.chat);
+      const send = active.some((r) => r.kind === "send");
+      const live = elapsedMs(probe.started, now) < probe.span;
+      if (probe.span && (send ? live : active.some((r) => r.window))) {
         return;
       }
       if (!wake) {
@@ -797,14 +801,13 @@ export class GatewayBrowserClient {
       probe.confirmAfterMs = null;
     } else {
       const rpc = this.#chatGrant(epoch, !wake);
-      const silence = elapsedMs(this.#lastInboundActivityAt, now);
       const quiet = this.#silentSendAt ? !this.#silentSendAt.first : rpc;
       const eligible = quiet || !this.#client.hasPendingRequests;
       const idle = !wake && this.#replyParts && eligible && silence >= 18_000;
       if (
         !wake &&
         elapsedMs(this.#lastInboundActivityAt, now) < this.#maxInboundSilenceMs &&
-        (!idle || (rpc?.kind === "send" && this.#lastProbeRoundTripMs >= SLOW_CHAT_RTT_MS)) &&
+        (!idle || (rpc?.kind === "send" && this.#lastProbeRoundTripMs >= SLOW_RTT_MS)) &&
         (this.#silentSendAt === null ||
           elapsedMs(this.#silentSendAt, now) < UNANSWERED_REQUEST_SILENCE_MS)
       ) {
@@ -817,7 +820,7 @@ export class GatewayBrowserClient {
       const confirmAfterMs = Math.ceil(timeoutMs / 2);
       probe = {
         idle: Boolean(idle && !rpc && !epoch),
-        span: calibrated ? confirmAfterMs + timeoutMs : 0,
+        span: this.#lastProbeRoundTripMs >= SLOW_RTT_MS ? confirmAfterMs + timeoutMs : 0,
         started: now,
         confirmAfterMs,
         expiresAfterMs: confirmAfterMs + timeoutMs,
@@ -858,11 +861,9 @@ export class GatewayBrowserClient {
       probe.confirmAfterMs = Math.min(slowIdle ? 1_000 : confirmAfterMs, probe.expiresAfterMs / 2);
     }
     const hello = this.#connectionHello;
-    const read = typeof probe.recovery === "number" ? probe.recovery : probe.expiresAfterMs;
-    const limit = probe.sent.size ? read : Math.min(read, probe.expiresAfterMs);
     void this.#client
       .request("health.ping", undefined, {
-        timeoutMs: limit - elapsedMs(probe.started, now),
+        timeoutMs: probe.expiresAfterMs - elapsedMs(probe.started, now),
         signal: probe.abort.signal,
         onSent: (id) => probe.sent.set(id, now),
       })
@@ -948,7 +949,7 @@ export class GatewayBrowserClient {
     if (elapsedMs(probe.started, now) <= probe.expiresAfterMs) {
       now.defer = true;
       this.#lastProbeRoundTripMs = elapsedMs(sent, now);
-      this.#slowChat = this.#lastProbeRoundTripMs >= SLOW_CHAT_RTT_MS;
+      this.#slowChat = this.#lastProbeRoundTripMs >= SLOW_RTT_MS;
       void (this.#slowChat && this.#awaitingReply.forEach((wait) => wait.window?.()));
     }
     queueMicrotask(() => probe.abort.abort());
@@ -1116,8 +1117,8 @@ export class GatewayBrowserClient {
     const timeoutMs = options?.timeoutMs;
     const body = isRecord(params) ? params : undefined;
     const initial = method === "sessions.messages.subscribe" && body?.initialHistory;
-    const optedIn = options?.initialHistoryResponseWindow === true && !options.background;
-    const normal = timeoutMs === DEFAULT_TIMEOUT_MS && !options?.signal;
+    const optIn =
+      options?.initialHistoryResponseWindow === true && !options.background && !options.signal;
     let window: Deadline | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const requestOptions: GatewayProtocolRequestOptions = {
@@ -1147,18 +1148,15 @@ export class GatewayBrowserClient {
         ) {
           const chat = initial || (method === "chat.send" && !options?.detachedCommand);
           const extended = this.#slowChat && (timeoutMs ?? 0) >= FIRST_REPLY_TIMEOUT_MS;
-          const priority = chat ? "chat" : extended && "long";
-          const first = (this.#silentSendAt.first ??= priority || { ...now });
+          const first = (this.#silentSendAt.first ??= chat || extended ? true : { ...now });
           void (this.#inboundSilenceProbe?.idle && this.#clearInboundSilenceProbe());
           const probe = this.#inboundSilenceProbe;
           if (this.#replyParts && chat) {
             const kind = !this.hello || window ? "history" : body?.sessionKey ? "send" : undefined;
-            const granted = (this.#slowChat || kind) && (typeof first === "string" ? now : first);
-            const held =
-              this.#lastInboundActivityAt.pipeline?.chat ??
-              (probe?.recovery
-                ? this.#chatGrant("live")?.chat
-                : !this.#silentSendAt.chatSent && this.#chatGrant() && this.#lastInboundActivityAt);
+            const granted = (this.#slowChat || kind) && (first === true ? now : first);
+            const last = this.#lastInboundActivityAt;
+            const grant = this.#chatGrant(probe?.recovery ? "live" : undefined);
+            const held = last.pipeline?.chat ?? (grant && (probe?.recovery ? grant.chat : last));
             this.#checkSleepGap(now, !held && !this.#silentSendAt.chatSent);
             if (!held && probe && !probe.abort.signal.aborted && !this.#silentSendAt.chatSent) {
               const cap = elapsedMs(probe.started, granted || now) + CHAT_WAIT_MS;
@@ -1179,7 +1177,7 @@ export class GatewayBrowserClient {
         options?.onSent?.(requestId);
       },
     };
-    if (this.#replyParts && optedIn && normal && isRecord(initial)) {
+    if (this.#replyParts && optIn && timeoutMs === DEFAULT_TIMEOUT_MS && isRecord(initial)) {
       const deadline = new AbortController();
       Object.assign(requestOptions, { timeoutMs: FIRST_REPLY_TIMEOUT_MS, signal: deadline.signal });
       const abort = () => deadline.abort();

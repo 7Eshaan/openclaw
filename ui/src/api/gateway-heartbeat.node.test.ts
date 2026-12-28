@@ -72,10 +72,10 @@ async function openChat(client: GatewayBrowserClient, delay?: number, ping = 0) 
   return ws;
 }
 
-async function expectReplacement(ws: MockWebSocket) {
+async function expectReplacement(ws: MockWebSocket, reason = "inbound silence probe timeout") {
   expect(ws.lastClose).toBeNull();
   await vi.advanceTimersByTimeAsync(1);
-  expect(ws.lastClose).toEqual({ code: 4000, reason: "inbound silence probe timeout" });
+  expect(ws.lastClose).toEqual({ code: 4000, reason });
   await vi.advanceTimersByTimeAsync(1);
   expect(wsInstances).toHaveLength(2);
 }
@@ -216,7 +216,9 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     void (at === -2 && client.checkInboundSilence(true));
     await vi.advanceTimersByTimeAsync(12_000);
     const second = startChat(client, method === "chat.send" ? subscribeMethod : "chat.send");
-    await vi.advanceTimersByTimeAsync(at === 17_001 ? 21_998 : 20_999);
+    const normal = at === 17_001 ? 21_998 : 20_999;
+    const measured = (at < 0 ? 36_000 - (at + 2) : 41_000 - at) - 12_001;
+    await vi.advanceTimersByTimeAsync(pingMs && at < 17_000 ? measured : normal);
     expect(probes(ws)).toHaveLength(before + 2);
     await expectReplacement(ws);
     await Promise.all([earlier, first, second]);
@@ -238,7 +240,7 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     const read = () => client.request(method, params, approval ? { timeoutMs: 60_000 } : undefined);
     const later = next === "send" ? startChat(client, "chat.send") : read();
     const laterId = JSON.parse(ws.sent.at(-1)!).id;
-    await vi.advanceTimersByTimeAsync(approval ? 34_000 : next === "send" ? 32_999 : 21_000);
+    await vi.advanceTimersByTimeAsync(approval ? 34_000 : next === "send" ? 35_999 : 21_000);
     if (next !== "send") {
       expect(ws.lastClose).toBeNull();
       ws.emitMessage(gatewaySuccessFrame(probes(ws).at(-1)!.id, {}));
@@ -247,7 +249,7 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
       ws.emitMessage(gatewaySuccessFrame(laterId, {}));
       expect(await result).toEqual({ status: "started" });
     } else {
-      await expectReplacement(ws);
+      await expectReplacement(ws, "gateway first reply timeout");
     }
     await Promise.all([result, later]);
   });
