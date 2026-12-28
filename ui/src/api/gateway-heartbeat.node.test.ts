@@ -186,13 +186,12 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
         expect(probes(ws)).toHaveLength(2);
       }
       const initialHistory = { ok: true, payload: { messages: ["x".repeat(87_300)] } };
-      const payload = { key: "main", initialHistory };
-      const text = JSON.stringify(gatewaySuccessFrame(id, payload));
+      const text = JSON.stringify(gatewaySuccessFrame(id, { key: "main", initialHistory }));
       for (let offset = 0; offset < text.length; offset += 8192) {
         await vi.advanceTimersByTimeAsync(500);
         ws.emitMessage([cap, id, offset, text.length, text.slice(offset, offset + 8192)]);
       }
-      expect(await history).toMatchObject(payload);
+      expect(await history).toMatchObject({ key: "main", initialHistory });
       timing().toHaveBeenCalledWith(expect.objectContaining({ id, ok: true, durationMs }));
       if (list) {
         ws.emitMessage(gatewaySuccessFrame(startupId, {}));
@@ -209,7 +208,6 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     client.stop();
   });
 
-  const wakeIf = (c: GatewayBrowserClient, due: boolean) => due && c.checkInboundSilence(true);
   const offsets = [-2, -1, 4_000, 4_999, 5_001, 17_000, 17_001];
   const joins = ["chat.send", subscribeMethod].flatMap((method) =>
     [0, 8_000].flatMap((ping) => offsets.map((at) => [method, ping, at] as const)),
@@ -219,12 +217,12 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     const ws = await openChat(client, 2_400, pingMs);
     const before = probes(ws).length;
     const earlier = client.request("sessions.list", {}, { timeoutMs: 60_000 }).catch(() => {});
-    wakeIf(client, at === -1);
+    void (at === -1 && client.checkInboundSilence(true));
     await vi.advanceTimersByTimeAsync(at < 0 ? at + 2 : at);
     const started = at === -1 ? 1 : at < 5_000 ? 0 : at < 17_000 ? 1 : 2;
     expect(probes(ws)).toHaveLength(before + started);
     const first = startChat(client, method);
-    wakeIf(client, at === -2);
+    void (at === -2 && client.checkInboundSilence(true));
     await vi.advanceTimersByTimeAsync(12_000);
     const second = startChat(client, method === "chat.send" ? subscribeMethod : "chat.send");
     await vi.advanceTimersByTimeAsync(at === 17_001 ? 21_998 : 20_999);
@@ -243,7 +241,7 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     ws.emitMessage(gatewaySuccessFrame(id, {}));
     expect(await earlier).toEqual({});
     const approval = next === "approval" || next === "probing";
-    wakeIf(client, next === "probing");
+    void (next === "probing" && client.checkInboundSilence(true));
     const method = approval ? subscribeMethod : "sessions.list";
     const params = approval ? { key: "main", includeApprovals: true } : {};
     const later =
