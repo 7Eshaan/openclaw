@@ -91,9 +91,10 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
   const wakes = ["before", "before-dial", "zero", "early", "before-sleep-dial", "sleep"];
   it.each([
     ...["open", "queued", "pipelined"].flatMap((m) => ["fast", "slow", "ping"].map((p) => [m, p])),
+    ["pipelined", "warm"],
     ...["cursor", "adopted", "adopted-pong", "adopted-mixed", "mixed"].map((m) => [m, "slow"]),
     ...wakes.map((mode) => [`wake-${mode}`, "slow"]),
-    ...["ping", "wake-before", "wake-zero", "wake-early"].map((mode) => [mode, "send"]),
+    ...["ping", "measured", "wake-before", "wake-zero", "wake-early"].map((m) => [m, "send"]),
   ])("bounds %s opening (%s)", async (admission, link) => {
     const options = { ...webchat, onRequestTiming: vi.fn(), url: "wss://example.test" };
     vi.stubGlobal("location", window.location);
@@ -111,7 +112,7 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     const { gateway, publish } = harness.createGatewayHarness(client, undefined, { initial });
     const { subscribeMessages: subscribe } = harness.createTestSessionCapability(gateway);
     const opening = startup ? await beginPipeline(client) : undefined;
-    const pingMs = admission === "ping" ? 4_951 : 0;
+    const pingMs = admission === "ping" ? 4_951 : admission === "measured" ? 8_000 : 0;
     const ws = opening?.ws ?? (await openChat(client, pingMs ? undefined : helloMs, pingMs));
     expect(boot && boot.adopt(options)).toBe(adopted && client);
     vi.setSystemTime(Date.now() + (admission.includes("sleep") ? 16_000 : 0));
@@ -126,7 +127,7 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     const timing = () => expect(options.onRequestTiming);
     const history = send ? startChat(client) : subscribe("main", query, startup).catch(asError);
     if (opening) {
-      await vi.advanceTimersByTimeAsync(helloMs);
+      await vi.advanceTimersByTimeAsync(link === "warm" ? 5_000 : helloMs);
       expect(ws.sent).toHaveLength(cursor ? 2 : 1);
       await connect(client, 30_000, [cap], undefined, 0, opening);
       holdReconnectReply(client);
@@ -147,12 +148,14 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
       await vi.advanceTimersByTimeAsync(500);
       expect(ws.lastClose).toBeNull();
     }
-    if (send) {
+    if (send || link === "warm") {
       await vi.advanceTimersByTimeAsync(27_280 - (Date.now() - started));
       expect(ws.lastClose).toBeNull();
-      await vi.advanceTimersByTimeAsync(5_719);
-      ws.emitMessage(gatewaySuccessFrame(id, { status: "started" }));
-      expect(await history).toEqual({ status: "started" });
+      await vi.advanceTimersByTimeAsync(admission === "measured" ? 8_720 : send ? 5_719 : 6_720);
+      const initialHistory = { ok: true, payload: { messages: [] } };
+      const reply = send ? { status: "started" } : { key: "main", agentId: null, initialHistory };
+      ws.emitMessage(gatewaySuccessFrame(id, reply));
+      expect(await history).toEqual(reply);
       await vi.advanceTimersByTimeAsync(30_000);
     } else if (link === "fast") {
       const ping = probes(ws)[0];
@@ -169,16 +172,13 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
         await vi.advanceTimersByTimeAsync(link === "ping" ? 2_400 : 0);
         ws.emitMessage(gatewaySuccessFrame(probes(ws)[0]!.id, {}));
       }
-      const read = late || admission.endsWith("mixed");
-      const list = read && client.request("sessions.list", {}).catch(asError);
+      const list = (late || admission.endsWith("mixed")) && client.request("sessions.list", {});
       const startupId = list && JSON.parse(ws.sent.at(-1)!).id;
-      const queuedMs = admission === "queued" ? helloMs : 0;
-      const durationMs = late ? 35_540 : wake ? 36_500 : 36_000 + queuedMs;
-      await vi.advanceTimersByTimeAsync(durationMs - 5_500 - (Date.now() - started));
+      const totalMs = (late ? 35_540 : wake ? 36_500 : 36_000) + (startup && !cursor ? helloMs : 0);
+      await vi.advanceTimersByTimeAsync(totalMs - 5_500 - (Date.now() - started));
       expect(ws.lastClose).toBeNull();
       if (late) {
-        expect(Date.now() - started).toBe(30_040);
-        expect(probes(ws)).toHaveLength(2);
+        expect([Date.now() - started, probes(ws).length]).toEqual([30_040, 2]);
       }
       const initialHistory = { ok: true, payload: { messages: ["x".repeat(87_300)] } };
       const text = JSON.stringify(gatewaySuccessFrame(id, { key: "main", initialHistory }));
@@ -187,11 +187,9 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
         ws.emitMessage([cap, id, offset, text.length, text.slice(offset, offset + 8192)]);
       }
       expect(await history).toMatchObject({ key: "main", initialHistory });
-      timing().toHaveBeenCalledWith(expect.objectContaining({ id, ok: true, durationMs }));
-      if (list) {
-        ws.emitMessage(gatewaySuccessFrame(startupId, {}));
-        await list;
-      }
+      timing().toHaveBeenCalledWith(expect.objectContaining({ id, ok: true, durationMs: totalMs }));
+      void (list && ws.emitMessage(gatewaySuccessFrame(startupId, {})));
+      await list;
       await vi.advanceTimersByTimeAsync(25_000);
     }
     expect(ws.sent.filter((raw) => JSON.parse(raw).method === method)).toHaveLength(1);
@@ -203,9 +201,8 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     client.stop();
   });
 
-  const offsets = [-2, -1, 4_000, 4_999, 5_001, 17_000, 17_001];
-  const joins = ["chat.send", subscribeMethod].flatMap((method) =>
-    [0, 8_000].flatMap((ping) => offsets.map((at) => [method, ping, at] as const)),
+  const joins = [-2, -1, 4_000, 4_999, 5_001, 17_000, 17_001].flatMap((at) =>
+    [0, 8_000].flatMap((ping) => ["chat.send", subscribeMethod].map((m) => [m, ping, at] as const)),
   );
   it.each(joins)("admits %s once with ping %i at %i ms", async (method, pingMs, at) => {
     const client = createClient(webchat);
@@ -241,9 +238,8 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     const read = () => client.request(method, params, approval ? { timeoutMs: 60_000 } : undefined);
     const later = next === "send" ? startChat(client, "chat.send") : read();
     const laterId = JSON.parse(ws.sent.at(-1)!).id;
-    await vi.advanceTimersByTimeAsync(approval ? 33_999 : next === "send" ? 32_999 : 20_999);
+    await vi.advanceTimersByTimeAsync(approval ? 34_000 : next === "send" ? 32_999 : 21_000);
     if (next !== "send") {
-      await vi.advanceTimersByTimeAsync(1);
       expect(ws.lastClose).toBeNull();
       ws.emitMessage(gatewaySuccessFrame(probes(ws).at(-1)!.id, {}));
       await vi.advanceTimersByTimeAsync(approval ? 1000 : 0);
@@ -257,19 +253,14 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
   });
 
   it.each([
-    ["idle", 30, 0, 33_000],
+    ...["idle", subscribeMethod].map((m) => [m, 30, 0, 33_000] as const),
     ["idle", 30, 8_000, 32_999],
-    ["chat.send", 30, 0, 20_000],
-    ["unflagged", 30, 0, 20_000],
-    [subscribeMethod, 30, 0, 33_000],
-    ["sessions.list", 2_400, 0, 20_000],
-    ["chat.send", 2_400, 0, 33_000],
-    [subscribeMethod, 2_400, 0, 33_000],
+    ...["chat.send", "unflagged", "plain"].map((m) => [m, 30, 0, 20_000] as const),
+    ...["sessions.list", "plain"].map((m) => [m, 2_400, 0, 20_000] as const),
+    ...["chat.send", subscribeMethod].map((m) => [m, 2_400, 0, 33_000] as const),
     ["chat.send", 30, 8_000, 33_999, "timeout"],
     [subscribeMethod, 30, 8_000, 33_000, "timeout12"],
     [subscribeMethod, 30, 8_000, 33_999, "abort"],
-    ["plain", 30, 0, 20_000],
-    ["plain", 2_400, 0, 20_000],
   ] as const)(
     "replaces a blackholed %s socket (hello %i ms, ping %i ms) at %i ms [case %#]",
     async (scenario, delay, pingMs, deadline, early?: "abort" | "timeout" | "timeout12") => {

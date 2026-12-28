@@ -15,6 +15,7 @@ const MAX_BOOT_BYTES = 2 * 1024 * 1024;
 const MAX_BOOT_WAIT_MS = 10_000;
 const boots = new WeakMap<GatewayBrowserClient, EarlyGateway>();
 type SubscriptionOptions = GatewaySessionMessageSubscriptionOptions;
+type ClaimScope = [owns?: () => boolean, owned?: Set<GatewaySessionMessageSubscription>];
 
 export class EarlyGateway {
   readonly client: GatewayBrowserClient;
@@ -26,7 +27,7 @@ export class EarlyGateway {
   private active = true;
   private draining = false;
   private subscription: Promise<GatewaySessionMessageSubscription> | undefined;
-  private claim?: { live: () => boolean; owns: () => boolean; historyMatches: boolean };
+  private claim?: { live: () => boolean | undefined; owns: () => boolean; historyMatches: boolean };
   private subscriptionRuntime:
     | typeof import("../lib/sessions/session-message-subscriptions.runtime.ts")
     | undefined;
@@ -191,7 +192,7 @@ export class EarlyGateway {
     return this.client;
   }
 
-  async takeSubscription(key: string, options: SubscriptionOptions, owns?: () => boolean) {
+  async takeSubscription(key: string, options: SubscriptionOptions, ...[owns, owned]: ClaimScope) {
     if (!this.active || this.finishNavigation()) {
       return null;
     }
@@ -202,8 +203,7 @@ export class EarlyGateway {
     if (key !== this.sessionKey || options.agentId?.trim() || options.mode) {
       return null;
     }
-    const live = () =>
-      owns?.() === true && !options.signal?.aborted && globalThis.location?.href === this.location;
+    const live = () => owns?.() && !options.signal?.aborted && location.href === this.location;
     const pending = this.subscription;
     this.subscription = undefined;
     if (!pending) {
@@ -248,7 +248,9 @@ export class EarlyGateway {
       this.claim = undefined;
       this.drain();
       for (const handle of release) {
+        owned?.add(handle);
         await this.subscriptionRuntime?.releaseGatewaySessionMessageSubscription(handle);
+        owned?.delete(handle);
       }
     }
   }
@@ -281,12 +283,10 @@ export class EarlyGateway {
   }
 
   private finishNavigation() {
-    if (globalThis.location?.href !== this.location && this.claim?.owns()) {
-      this.claim = undefined;
-      this.drain();
-      return true;
-    }
-    return false;
+    const moved = globalThis.location?.href !== this.location && this.claim?.owns();
+    this.claim = moved ? undefined : this.claim;
+    void (moved && this.drain());
+    return moved;
   }
 
   private expire = () =>
@@ -326,7 +326,7 @@ export function takeEarlyGatewaySubscription(
   client: GatewayBrowserClient,
   key: string,
   options: GatewaySessionMessageSubscriptionOptions,
-  isCurrent?: () => boolean,
+  ...scope: ClaimScope
 ): Promise<GatewaySessionMessageSubscription | null> | undefined {
-  return boots.get(client)?.takeSubscription(key, options, isCurrent);
+  return boots.get(client)?.takeSubscription(key, options, ...scope);
 }

@@ -739,11 +739,12 @@ export class GatewayBrowserClient {
   #checkSleepGap(now: WatchTime, freshChat = false, at = this.#silentSendAt?.chatSent) {
     const gap = elapsedMs(this.#silenceCheckedAt, now);
     const chat = gap > 3 * INBOUND_SILENCE_CHECK_INTERVAL_MS && at;
-    const slept = gap >= SLEEP_LOSES_REQUESTS_MS || (chat && elapsedMs(chat, now) >= CHAT_WAIT_MS);
+    const expired = chat && elapsedMs(chat, now) >= CHAT_WAIT_MS;
+    const slept = gap >= SLEEP_LOSES_REQUESTS_MS || expired;
     const reset = slept || (freshChat && this.#inboundSilenceProbe?.recovery);
     if (chat || (reset && (freshChat || this.#chatGrant()))) {
       this.#silenceCheckedAt = now;
-      void (reset && delete this.#silentSendAt?.chatSent);
+      void ((expired || (reset && this.#chatGrant())) && delete this.#silentSendAt?.chatSent);
       this.#clearInboundSilenceProbe();
     }
     return slept;
@@ -774,6 +775,11 @@ export class GatewayBrowserClient {
     let probe = this.#inboundSilenceProbe;
     if (probe && elapsedMs(probe.started, now) >= probe.expiresAfterMs) {
       if (!wake) {
+        const measured = elapsedMs(probe.started, now) < (probe.calibrated ?? 0);
+        const [owner, peer] = [...this.#awaitingReply.values()].filter((r) => r.chat);
+        if (measured && !peer && owner?.kind === "send" && owner === this.#silentSendAt) {
+          return;
+        }
         this.forceReconnect("inbound silence probe timeout");
         return;
       }
@@ -826,7 +832,9 @@ export class GatewayBrowserClient {
       const start = epoch ?? (first?.window && !first.chat ? this.#lastInboundActivityAt : first);
       if (start) {
         const ageMs = first?.chat ? elapsedMs(first, now) - INBOUND_SILENCE_CHECK_INTERVAL_MS : 0;
-        const left = CHAT_WAIT_MS - Math.max(elapsedMs(start, now), ageMs);
+        const remaining = CHAT_WAIT_MS - Math.max(elapsedMs(start, now), ageMs);
+        const warm = first && first === this.#lastInboundActivityAt.pipeline;
+        const left = warm ? Math.max(remaining, DEFAULT_TIMEOUT_MS - silence) : remaining;
         const capMs = Math.min(probe.expiresAfterMs, CHAT_WAIT_MS - UNANSWERED_REQUEST_SILENCE_MS);
         if (slept || (wake && epoch && left > 0)) {
           const cap = left + 2 * INBOUND_SILENCE_CHECK_INTERVAL_MS;

@@ -233,7 +233,8 @@ export function createSessionScopedOperations(host: SessionScopedOperationsHost)
       if (!isCurrent()) {
         throw new Error("Session message subscription completed on a replaced Gateway connection");
       }
-      const early = takeEarlyGatewaySubscription(client, normalizedKey, options, isCurrent);
+      const claim = [isCurrent, ownedSubscriptions] as const;
+      const early = takeEarlyGatewaySubscription(client, normalizedKey, options, ...claim);
       const subscription =
         (early ? await early : null) ??
         (await runtime
