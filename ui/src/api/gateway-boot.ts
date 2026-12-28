@@ -142,7 +142,7 @@ export class EarlyGateway {
           });
       })
       .then((subscription) => {
-        if (!this.active || !this.retain(subscription)) {
+        if (this.active && !this.retain(subscription)) {
           throw new Error("Early Gateway retired");
         }
         return subscription;
@@ -202,32 +202,34 @@ export class EarlyGateway {
     if (key !== this.sessionKey || options.agentId?.trim() || options.mode) {
       return null;
     }
+    const live = () =>
+      owns?.() === true && !options.signal?.aborted && globalThis.location?.href === this.location;
     const pending = this.subscription;
     this.subscription = undefined;
     if (!pending) {
-      this.claim = this.draining && owns?.() && !this.claim?.() ? undefined : this.claim;
+      this.claim = live() && !this.claim?.() ? undefined : this.claim;
       this.drain();
       return null;
     }
     const historyMatches = JSON.stringify(options.initialHistory) === JSON.stringify(this.history);
-    const live = () =>
-      owns?.() === true && !options.signal?.aborted && globalThis.location?.href === this.location;
     this.claim = this.owner && owns ? (extend) => (!extend || historyMatches) && live() : undefined;
+    let release: (() => Promise<void>) | undefined;
     try {
       const subscription = await pending;
       const runtime = this.subscriptionRuntime;
-      if (!this.active || !runtime || this.claim?.() === false) {
+      if (!this.active || !runtime || (owns && !live())) {
+        await runtime?.releaseGatewaySessionMessageSubscription(subscription);
         throw new Error("Early Gateway retired");
       }
       if (options.includeLiveToolOutput) {
-        void (this.claim && this.drain());
+        void (this.claim?.() && this.drain());
+        release = () => runtime.releaseGatewaySessionMessageSubscription(subscription);
         const upgraded = await runtime
           .getGatewaySessionMessageSubscriptionCoordinator(this.client.sessionMessageRequests)
           .acquire(this.sessionKey, {
             includeApprovals: subscription.includeApprovals,
             includeLiveToolOutput: true,
-          })
-          .finally(() => runtime.releaseGatewaySessionMessageSubscription(subscription));
+          });
         if (
           !this.active ||
           this.claim?.() === false ||
@@ -244,11 +246,10 @@ export class EarlyGateway {
       }
       return subscription;
     } finally {
-      if (this.claim?.() === false) {
-        this.fallback();
-      }
+      void (this.claim?.() === false && this.fallback());
       this.claim = undefined;
       this.drain();
+      await release?.();
     }
   }
 

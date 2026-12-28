@@ -161,6 +161,7 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     } else if (link === "fast") {
       const ping = probes(ws)[0];
       ws.emitMessage(ping ? gatewaySuccessFrame(ping.id, {}) : { type: "event", event: "tick" });
+      setTimeout(() => ws.emitMessage({ type: "event", event: "tick" }), 15_000);
       await vi.advanceTimersByTimeAsync(23_999);
       timing().not.toHaveBeenCalledWith(expect.objectContaining({ id }));
       await vi.advanceTimersByTimeAsync(1);
