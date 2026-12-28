@@ -25,7 +25,8 @@ import {
   cleanupAgentRunnerMediaTestState,
 } from "./agent-runner.media-paths.test-harness.js";
 import type { FollowupRun } from "./queue.js";
-import type { InternalFollowupRun } from "./queue/types.js";
+import { bindQueuedGroupHistory, type InternalFollowupRun } from "./queue/types.js";
+import { bindQueuedQuotedMediaRefresh } from "./queued-message-refresh.js";
 import { prepareReplyToolAuthority } from "./reply-tool-authority.js";
 import { createMockTypingController } from "./test-helpers.js";
 import { createTypingSignaler } from "./typing-mode.js";
@@ -72,6 +73,82 @@ describe("runReplyAgent media path normalization", () => {
       transcriptPrompt: "Transcript:\nCheck the booking",
     });
   });
+
+  it.each([false, true])(
+    "submits a restored withdrawn quote without its old media note (hint=%s)",
+    async (hint) => {
+      const note = "[media attached: /tmp/withdrawn.png (image/png)]";
+      const media = [
+        {
+          path: "/tmp/withdrawn.png",
+          contentType: "image/png",
+          source: "quote" as const,
+          messageId: "alice-photo",
+        },
+      ];
+      const input = { text: "Describe this", media };
+      const recorder = createUserTurnTranscriptRecorder({
+        input,
+        resolveInput: () => input,
+        target: () => undefined,
+      });
+      const replyOperation = createRegisteredReplyOperation({
+        sessionKey: "main",
+        sessionId: "session",
+        resetTriggered: false,
+      });
+      onTestFinished(() => replyOperation.complete());
+      const params = await makeReplyParams({
+        replyOperation,
+        prompt: note + "\nDescribe this",
+        transcriptCommandBody: note + "\nDescribe this",
+      });
+      const queued: InternalFollowupRun = params.followupRun;
+      queued.userTurnTranscriptRecorder = recorder;
+      queued.media = media;
+      queued.currentTurnImagesPrepared = true;
+      queued.images = [{ type: "image", data: "cXVvdGVk", mimeType: "image/png" }];
+      queued.imageOrder = ["inline"];
+      queued.mediaImageLayout = { slots: [{ kind: "inline", factIndex: 0 }] };
+      bindQueuedGroupHistory(queued, {
+        owner: Symbol("restored-quote"),
+        key: "group",
+        own: [],
+        carried: [],
+        spare: 0,
+        includesSender: () => true,
+        replyTarget: {
+          entry: { messageId: "alice-photo", sender: "Alice", body: "" },
+          original: "",
+          renderEdit: () => undefined,
+          snapshot: () => ({ messageId: "alice-photo", senderIds: ["alice"], body: null }),
+        },
+      });
+      bindQueuedQuotedMediaRefresh(queued, { input, media, mediaNote: { text: note, media } });
+      const prefix = hint ? "Retained session hint\n\n" : "";
+      params.commandBody = note + "\n" + prefix + "Describe this";
+      setRuntimeConfigSnapshot(queued.run.config);
+      runEmbeddedAgentMock.mockResolvedValue({
+        payloads: [{ text: "ok" }],
+        meta: { agentMeta: { sessionId: "session", provider: "anthropic", model: "claude" } },
+      });
+      await runReplyAgent(params);
+      expect(nativeCall()).toMatchObject({
+        prompt: prefix + "Describe this",
+        transcriptPrompt: "Describe this",
+      });
+      const call = nativeCall();
+      expect(
+        JSON.stringify({
+          prompt: call?.prompt,
+          transcriptPrompt: call?.transcriptPrompt,
+          media: call?.media,
+          images: call?.images,
+          recorded: await recorder.resolveMessage(),
+        }),
+      ).not.toMatch(/withdrawn\.png|cXVvdGVk/);
+    },
+  );
 
   it.each(["device-a", "device-b"])(
     "steers active non-streaming prompts from reviewer %s in steer queue mode",

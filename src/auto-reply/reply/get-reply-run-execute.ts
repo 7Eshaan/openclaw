@@ -753,18 +753,26 @@ export async function executePreparedReplyRun(
   if (userTurnTranscriptRecorder?.replaceTextBeforePersistence && readEditedBodies) {
     const recorder = userTurnTranscriptRecorder;
     const queued: InternalFollowupRun = followupRun;
-    queued.refreshQueuedMessage = async (prompt) => {
-      if (prompt !== queuedBody || recorder.hasPersisted() || recorder.getPendingInputMessage?.()) {
+    queued.refreshQueuedMessage = async (prompt, omittedMediaIndexes) => {
+      if (
+        (prompt !== queuedBody && prompt !== prefixedCommandBody) ||
+        recorder.hasPersisted() ||
+        recorder.getPendingInputMessage?.()
+      ) {
         return undefined;
       }
-      const edit = await readEditedBodies();
+      const edit = await readEditedBodies(omittedMediaIndexes);
       if (!edit) {
         return undefined;
       }
       recorder.replaceTextBeforePersistence?.(edit.text);
       const message = await recorder.resolveMessage();
       return message?.content === edit.text
-        ? { prompt: edit.prompt, transcriptPrompt: edit.transcriptPrompt, message }
+        ? {
+            prompt: prompt === prefixedCommandBody ? edit.prefixedPrompt : edit.prompt,
+            transcriptPrompt: edit.transcriptPrompt,
+            message,
+          }
         : undefined;
     };
   }

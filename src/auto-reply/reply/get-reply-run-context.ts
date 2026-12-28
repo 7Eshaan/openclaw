@@ -753,31 +753,41 @@ export async function prepareReplyRunContext(params: RunPreparedReplyParams) {
     const lifecycle = opts?.turnAdoptionLifecycle;
     const read = lifecycle?.readQueuedEdit;
     const readEditedBodies =
-      lifecycle?.admission === "exclusive" &&
-      read &&
+      ((lifecycle?.admission === "exclusive" && read) ||
+        (pendingGroupHistory?.replyTarget &&
+          sessionCtx.MediaUnderstanding?.some(
+            (output) => sessionCtx.media?.[output.attachmentIndex]?.source === "quote",
+          ))) &&
       inboundEventKind !== "room_event" &&
       !isBareSessionReset
-        ? async () => {
-            const latest = await read();
-            if (latest === undefined) {
+        ? async (omittedMediaIndexes?: ReadonlySet<number>) => {
+            const editedCaption = lifecycle?.admission === "exclusive" ? await read?.() : undefined;
+            if (editedCaption === undefined && !omittedMediaIndexes?.size) {
               return undefined;
             }
             const caption = readChannelCommandSource(sessionCtx)?.text ?? sessionCtx.RawBody ?? "";
             const raw = caption.trim();
-            const outputs = sessionCtx.MediaUnderstanding ?? [];
-            const render = (body: string) =>
-              normalizeInboundTextNewlines(formatMediaUnderstandingBody({ body, outputs }));
-            const original = render(raw);
+            const latest = editedCaption ?? raw;
+            const originalOutputs = sessionCtx.MediaUnderstanding ?? [];
+            const outputs = originalOutputs.filter(
+              (output) => !omittedMediaIndexes?.has(output.attachmentIndex),
+            );
+            const unchanged = latest === raw && outputs.length === originalOutputs.length;
+            const render = (body: string, selected = outputs) =>
+              normalizeInboundTextNewlines(
+                formatMediaUnderstandingBody({ body, outputs: selected }),
+              );
+            const original = render(raw, originalOutputs);
             const body = render(latest);
             const pages = sessionCtx.LinkUnderstanding?.length
               ? normalizeInboundTextNewlines(`\n\n${sessionCtx.LinkUnderstanding.join("\n")}`)
               : undefined;
             const retainedPages = normalizeInboundTextNewlines(
-              params.selectPreparedLinks?.(latest) ?? "",
+              latest === raw ? (pages?.trim() ?? "") : (params.selectPreparedLinks?.(latest) ?? ""),
             );
             const replace = (prepared: string) => {
               const text = normalizeInboundTextNewlines(prepared);
-              if (latest === raw) {
+              if (unchanged) {
                 return text;
               }
               if (!text.startsWith(original)) {
@@ -793,7 +803,7 @@ export async function prepareReplyRunContext(params: RunPreparedReplyParams) {
                 return agentText;
               }
               const text = normalizeInboundTextNewlines(ctx.MediaUnderstandingTranscriptText);
-              if (latest === raw) {
+              if (unchanged) {
                 return text;
               }
               const transcriptMedia = normalizeMediaFacts(sessionCtx.media);
@@ -848,6 +858,9 @@ export async function prepareReplyRunContext(params: RunPreparedReplyParams) {
             }
             return {
               prompt: annotateBody(agentText || MEDIA_ONLY_USER_TEXT),
+              prefixedPrompt: annotateBody(
+                applySessionHints({ baseBody: agentText || MEDIA_ONLY_USER_TEXT, abortedLastRun }),
+              ),
               transcriptPrompt: prependMediaNote(transcriptText || MEDIA_ONLY_USER_TEXT),
               text: transcriptText,
             };

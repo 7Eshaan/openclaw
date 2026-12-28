@@ -12,11 +12,7 @@ import {
 } from "../../../sessions/user-turn-transcript.js";
 import { extractTextFromChatContent } from "../../../shared/chat-content.js";
 import { buildCollectPrompt } from "../../../utils/queue-helpers.js";
-import {
-  collectCurrentInboundContext,
-  getFollowupOriginRouting,
-  hasPreparedCurrentTurnImages,
-} from "./delivery-context.js";
+import { getFollowupOriginRouting, hasPreparedCurrentTurnImages } from "./delivery-context.js";
 import type { FollowupRun, InternalFollowupRun } from "./types.js";
 type OriginRoutingMetadata = Pick<
   InternalFollowupRun,
@@ -171,7 +167,6 @@ export async function refreshQueuedFollowupSources(run: InternalFollowupRun): Pr
         : source.prompt,
     transcriptPrompt:
       items.length > 1 ? buildCollectTranscriptInput(items).text : source.transcriptPrompt,
-    currentInboundContext: collectCurrentInboundContext(items),
   });
 }
 
