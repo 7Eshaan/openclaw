@@ -114,6 +114,7 @@ import {
   type FollowupRun,
   type InternalFollowupRun,
   type QueuedGroupHistory,
+  type QueuedSteeringContext,
 } from "./queue/types.js";
 import { bindReplySourceInput } from "./reply-source-binding.js";
 import { drainFormattedSystemEvents } from "./session-system-events.js";
@@ -1553,6 +1554,8 @@ describe("runPreparedReply media-only handling", () => {
     "notice",
     "notice-mixed",
     "notice-valid",
+    "retry-described",
+    "retry-notice",
   ] as const;
   it.each(quotedMediaCases)("projects quoted attachments before %s persistence", async (mode) => {
     const key = `withdrawn-media-${mode}`;
@@ -1588,12 +1591,22 @@ describe("runPreparedReply media-only handling", () => {
       contentType: "image/png",
       ...(mode === "direct" ? {} : { source: "quote" as const, messageId: "alice-photo" }),
     };
+    const retry = mode === "retry-described" || mode === "retry-notice";
     const described =
-      mode === "described" || mode === "described-mixed" || mode === "described-edited";
-    const notice = mode === "notice" || mode === "notice-mixed" || mode === "notice-valid";
+      mode === "described" ||
+      mode === "described-mixed" ||
+      mode === "described-edited" ||
+      mode === "retry-described";
+    const notice =
+      mode === "notice" ||
+      mode === "notice-mixed" ||
+      mode === "notice-valid" ||
+      mode === "retry-notice";
     const mixed = mode === "described-mixed" || mode === "notice-mixed";
     const marker = "[Image attachment could not be analyzed]";
     const raw = "Describe this. Keep [Image] in my text." + (notice ? `\n\n${marker}` : "");
+    let editedCaption =
+      "Updated question. Keep [Image] in my text." + (notice ? `\n\n${marker}` : "");
     const media = [
       quoted,
       ...(mixed ? [{ path: "/tmp/retained-photo.png", contentType: "image/png" }] : []),
@@ -1671,14 +1684,14 @@ describe("runPreparedReply media-only handling", () => {
     await runPrepared({
       ...input,
       sessionKey: key,
-      abortedLastRun: mode === "described-edited",
+      abortedLastRun: mode === "described-edited" || retry,
       opts:
-        mode === "described-edited"
+        mode === "described-edited" || retry
           ? {
               turnAdoptionLifecycle: {
                 admission: "exclusive",
                 onAdopted: () => {},
-                readQueuedEdit: async () => "Updated question. Keep [Image] in my text.",
+                readQueuedEdit: async () => editedCaption,
               },
             }
           : undefined,
@@ -1687,8 +1700,58 @@ describe("runPreparedReply media-only handling", () => {
     const recorder = expectDefined(source.userTurnTranscriptRecorder, "quoted input recorder");
     await recorder.resolveMessage();
     expect(source.images ?? []).toEqual(described ? [] : [image]);
+    if (retry) {
+      const { createSteeredCliMessageInjection } =
+        await import("../../agents/cli-runner/execute-plugin.steered-transcript.js");
+      const cliHelpers = await import("../../agents/cli-runner/helpers.js");
+      const loadImages = vi.spyOn(cliHelpers, "loadCliPromptImages").mockResolvedValue([]);
+      const { MessageInjectionTargetUnavailableError } =
+        await import("./message-injection-authority.js");
+      const nativeQueue = vi.fn(async () => {
+        throw new MessageInjectionTargetUnavailableError(
+          "native turn closed before submission",
+          "session_ended",
+        );
+      });
+      const injection = createSteeredCliMessageInjection({
+        getInjection: () => ({ isAvailable: () => true, queueMessage: nativeQueue }),
+        signal: new AbortController().signal,
+        context: {
+          params: { runId: key, workspaceDir: source.run.workspaceDir },
+          backendResolved: { id: "claude-cli" },
+        },
+      });
+      const currentInboundContext: QueuedSteeringContext = {
+        ...source.currentInboundContext,
+        text: source.currentInboundContext?.text ?? "",
+        refreshQueuedMessage: source.refreshQueuedMessage,
+      };
+      try {
+        await expect(
+          injection.queueMessage(
+            requireRunReplyAgentCall().commandBody,
+            {
+              images: source.images,
+              media: source.media,
+              imageOrder: source.imageOrder,
+              userTurnTranscriptRecorder: recorder,
+              currentInboundContext,
+            },
+            () => {},
+            "source-bound",
+          ),
+        ).rejects.toThrow("native turn closed before submission");
+      } finally {
+        loadImages.mockRestore();
+      }
+      expect(nativeQueue).toHaveBeenCalledOnce();
+      expect(source.prompt).toContain(editedCaption);
+      expect(source.prompt).toContain("previous agent run was interrupted");
+      expect(recorder.hasPersisted()).toBe(false);
+      editedCaption = "Final question. Keep [Image] in my text." + (notice ? `\n\n${marker}` : "");
+    }
     withdrawn = mode !== "captionless" && mode !== "notice-valid";
-    if (notice) {
+    if (notice && !retry) {
       const refreshed = await source.refreshQueuedMessage?.(source.prompt);
       const recorded = await recorder.resolveMessage();
       expect(refreshed?.prompt?.split(marker)).toHaveLength(mode === "notice-valid" ? 3 : 2);
@@ -1749,7 +1812,8 @@ describe("runPreparedReply media-only handling", () => {
       { agentId: "default", sessionKey: key, storePath: resolveSessionStorePathCore() },
       { sessionId: source.run.sessionId, updatedAt: 1 },
     );
-    expect(enqueueFollowupRun(key, source, { mode, debounceMs: 0 })).toBe(true);
+    const queueMode = mode === "collect" ? "collect" : "followup";
+    expect(enqueueFollowupRun(key, source, { mode: queueMode, debounceMs: 0 })).toBe(true);
     const others: FollowupRun[] = [];
     if (mode === "collect") {
       for (const validQuote of [false, true]) {
@@ -1831,6 +1895,16 @@ describe("runPreparedReply media-only handling", () => {
       "alice-photo.png",
     );
     expect(JSON.stringify(recorded)).not.toContain("alice-photo.png");
+    if (retry) {
+      expect(followupRun.prompt).toContain("previous agent run was interrupted");
+      for (const text of [followupRun.prompt, followupRun.transcriptPrompt, recorded?.content]) {
+        expect(text).toContain(editedCaption);
+        expect(text).not.toContain("WITHDRAWN_DETAIL");
+        if (notice) {
+          expect(typeof text === "string" ? text.split(marker) : []).toHaveLength(2);
+        }
+      }
+    }
     expect(followupRun.currentInboundContext?.text).toContain("Withdrawn quote");
     expect(followupRun.currentInboundContext?.text).not.toContain("Quoted caption");
     if (mode === "collect") {
