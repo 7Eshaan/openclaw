@@ -301,7 +301,8 @@ vi.mock("../../utils/provider-utils.js", () => ({
   isReasoningTagProvider: vi.fn().mockReturnValue(false),
 }));
 
-vi.mock("../command-detection.js", () => ({
+vi.mock("../command-detection.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../command-detection.js")>()),
   hasControlCommand: vi.fn().mockReturnValue(false),
 }));
 
@@ -1556,6 +1557,8 @@ describe("runPreparedReply media-only handling", () => {
     "notice-valid",
     "retry-described",
     "retry-notice",
+    "notice-directive",
+    "notice-directive-valid",
   ] as const;
   it.each(quotedMediaCases)("projects quoted attachments before %s persistence", async (mode) => {
     const key = `withdrawn-media-${mode}`;
@@ -1589,9 +1592,13 @@ describe("runPreparedReply media-only handling", () => {
     const quoted = {
       path: "/tmp/alice-photo.png",
       contentType: "image/png",
-      ...(mode === "direct" ? {} : { source: "quote" as const, messageId: "alice-photo" }),
+      ...(mode === "direct" ? {} : { source: "quote" as const }),
+      ...(mode === "notice-directive" || mode === "notice-directive-valid"
+        ? { messageId: "alice-photo" }
+        : {}),
     };
     const retry = mode === "retry-described" || mode === "retry-notice";
+    const directive = mode === "notice-directive" || mode === "notice-directive-valid";
     const described =
       mode === "described" ||
       mode === "described-mixed" ||
@@ -1601,15 +1608,26 @@ describe("runPreparedReply media-only handling", () => {
       mode === "notice" ||
       mode === "notice-mixed" ||
       mode === "notice-valid" ||
-      mode === "retry-notice";
+      mode === "retry-notice" ||
+      directive;
     const mixed = mode === "described-mixed" || mode === "notice-mixed";
     const marker = "[Image attachment could not be analyzed]";
-    const raw = "Describe this. Keep [Image] in my text." + (notice ? `\n\n${marker}` : "");
+    const userWords = "Describe this. Keep [Image] in my text." + (notice ? `\n\n${marker}` : "");
+    const raw = (directive ? "/think high " : "") + userWords;
     let editedCaption =
       "Updated question. Keep [Image] in my text." + (notice ? `\n\n${marker}` : "");
     const media = [
       quoted,
-      ...(mixed ? [{ path: "/tmp/retained-photo.png", contentType: "image/png" }] : []),
+      ...(mixed
+        ? [
+            {
+              path: "/tmp/retained-photo.png",
+              contentType: "image/png",
+              source: "quote" as const,
+              messageId: "other-photo",
+            },
+          ]
+        : []),
     ];
     const outputs = described
       ? [
@@ -1681,10 +1699,33 @@ describe("runPreparedReply media-only handling", () => {
       expect(input.ctx.MediaUnderstanding).toEqual([]);
       Object.assign(input.sessionCtx, input.ctx, { BodyStripped: input.ctx.agentText });
     }
+    let directiveParams: Partial<ReplyRunParams> = {};
+    if (directive) {
+      const { routeReplyDirectivesForTest } =
+        await import("./get-reply-directives-routing.test-support.js");
+      const { buildTestCtx } = await import("./test-ctx.js");
+      const ctx = buildTestCtx({
+        ...input.ctx,
+        CommandAuthorized: true,
+        Provider: "whatsapp",
+        Surface: "whatsapp",
+      });
+      const sessionCtx = { ...ctx };
+      const routed = await routeReplyDirectivesForTest(ctx, { sessionCtx });
+      const levels = await routed.resolveModelLevels();
+      expect(routed.directives).toMatchObject({ hasThinkDirective: true, thinkLevel: "high" });
+      expect(sessionCtx.agentText).not.toContain("/think high");
+      Object.assign(input.sessionCtx, sessionCtx);
+      directiveParams = {
+        directives: routed.directives,
+        resolvedThinkLevel: levels.resolvedThinkLevel,
+      };
+    }
     await runPrepared({
       ...input,
+      ...directiveParams,
       sessionKey: key,
-      abortedLastRun: mode === "described-edited" || retry,
+      abortedLastRun: mode === "described-edited" || retry || mode === "notice-directive",
       opts:
         mode === "described-edited" || retry
           ? {
@@ -1750,12 +1791,22 @@ describe("runPreparedReply media-only handling", () => {
       expect(recorder.hasPersisted()).toBe(false);
       editedCaption = "Final question. Keep [Image] in my text." + (notice ? `\n\n${marker}` : "");
     }
-    withdrawn = mode !== "captionless" && mode !== "notice-valid";
+    const quoteRemains = mode === "notice-valid" || mode === "notice-directive-valid";
+    withdrawn = mode !== "captionless" && !quoteRemains;
     if (notice && !retry) {
-      const refreshed = await source.refreshQueuedMessage?.(source.prompt);
+      const refreshed = await source.refreshQueuedMessage?.(
+        mode === "notice-directive" ? requireRunReplyAgentCall().commandBody : source.prompt,
+      );
       const recorded = await recorder.resolveMessage();
-      expect(refreshed?.prompt?.split(marker)).toHaveLength(mode === "notice-valid" ? 3 : 2);
-      expect(refreshed?.prompt).toContain(raw);
+      expect(refreshed?.prompt?.split(marker)).toHaveLength(quoteRemains ? 3 : 2);
+      expect(refreshed?.prompt).toContain(userWords);
+      if (directive) {
+        expect(refreshed?.prompt).not.toContain("/think high");
+        if (withdrawn) {
+          expect(refreshed?.prompt).toContain("previous agent run was interrupted");
+        }
+        expect(source.run.thinkLevel).toBe("high");
+      }
       expect(recorded?.content).toBe(raw);
       if (mixed) {
         expect(refreshed?.prompt).toContain("[Image attachment could not be analyzed (HTTP 503)]");

@@ -508,3 +508,107 @@ it("collects a reclaimed first photo and a second queued attachment in source or
     await settleUserTurnPendingInput(aggregate);
   }
 });
+
+it("reclaims a released WhatsApp quoted photo after failed persistence", async () => {
+  provider = "whatsapp";
+  await upsertSessionEntryCore(scope(), { sessionId, updatedAt: 1 });
+  const { loadBundledPluginFacade } =
+    await import("../../test-utils/bundled-plugin-public-surface.js");
+  const { createWebOnMessageHandler, createTestWebInboundMessage } = await loadBundledPluginFacade<
+    typeof import("../../../extensions/whatsapp/test-api.js")
+  >({ pluginId: "whatsapp", artifactBasename: "test-api.js" });
+  const { buildChannelInboundEventContext } = await import("../../plugin-sdk/channel-inbound.js");
+  const { getChildLogger } = await import("../../logging.js");
+  const preparePhoto = async (quoted: boolean) => {
+    const saved = await saveMediaBuffer(
+      Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mP8/x8AAwMCAO+j5S8AAAAASUVORK5CYII=",
+        "base64",
+      ),
+      "image/png",
+      "inbound",
+      undefined,
+      "photo.png",
+    );
+    let media: MediaFact[] | undefined;
+    const backgroundTasks = new Set<Promise<unknown>>();
+    const handler = createWebOnMessageHandler({
+      cfg: {
+        channels: {
+          whatsapp: {
+            groupPolicy: "allowlist",
+            groupAllowFrom: ["+222"],
+            groups: { "123@g.us": { requireMention: true } },
+          },
+        },
+      },
+      buildContext: buildChannelInboundEventContext,
+      replyLogger: getChildLogger(),
+      verbose: false,
+      connectionId: "photo-redelivery",
+      maxMediaBytes: 1024,
+      groupHistoryLimit: 0,
+      groupHistories: new Map(),
+      groupMemberNames: new Map(),
+      backgroundTasks,
+      replyResolver: async () => undefined,
+      dispatchReplyFromConfig: async ({ ctx }) => {
+        media = ctx.media;
+        return { queuedFinal: false, counts: { final: 0, block: 0, tool: 0 } };
+      },
+    });
+    const photo = {
+      path: saved.path,
+      type: "image/png",
+      kind: "image" as const,
+      ...(quoted ? { source: "quote" as const, messageId: "alice-photo" } : {}),
+    };
+    await handler(
+      createTestWebInboundMessage({
+        event: { id: "42" },
+        payload: { body: "what is in this photo?", media: photo },
+        platform: {
+          chatJid: "123@g.us",
+          senderJid: "222@s.whatsapp.net",
+          selfJid: "123@s.whatsapp.net",
+        },
+        group: { mentions: { jids: ["123@s.whatsapp.net"] } },
+        admission: { conversation: { kind: "group", id: "123@g.us" }, sender: { id: "+222" } },
+        quote: {
+          context: {
+            id: "alice-photo",
+            body: "",
+            sender: { jid: "111@s.whatsapp.net", label: "Alice" },
+            media: { contentType: "image/png", kind: "image" },
+          },
+        },
+      }),
+    );
+    await Promise.all(backgroundTasks);
+    assert(media?.length === 1);
+    return { media, path: saved.path };
+  };
+  const original = await preparePhoto(false);
+  const receipt = await failFirstAppend(original.media);
+  expect(receipt).toMatchObject({ state: "cancelled" });
+  await closeOpenClawAgentDatabasesAsync();
+  closeOpenClawAgentDatabasesForTest();
+  await unlink(original.path);
+  expect(storedRow()).toEqual(receipt);
+  const fresh = await preparePhoto(true);
+  const redelivery = await answer(fresh.media);
+  expect(storedRow()).toEqual({ ...receipt, run_id: "ingress-attempt-2", state: "queued" });
+  await redelivery.recorder.persistApproved();
+  await settleUserTurnPendingInput(redelivery.recorder);
+  expect((await listSessionPendingInputs(scope())).items).toEqual([]);
+  const duplicate = attempt("ingress-attempt-3", fresh.media);
+  await duplicate.stage();
+  await duplicate.recorder.persistApproved();
+  await settleUserTurnPendingInput(duplicate.recorder);
+  const messages = (await loadTranscriptEvents(scope())).filter(
+    (event) => isRecord(event) && event.type === "message",
+  );
+  expect(messages).toHaveLength(1);
+  expect(JSON.stringify(messages)).not.toContain('"messageId":"alice-photo"');
+  expect((await readFile(fresh.path)).length).toBeGreaterThan(0);
+});

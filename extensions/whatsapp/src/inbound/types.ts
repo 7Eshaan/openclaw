@@ -82,7 +82,6 @@ export type WebInboundCallbackMessage = {
       url?: string;
       kind?: ChannelInboundMediaInput["kind"];
       source?: "quote";
-      messageId?: string;
     };
     location?: NormalizedLocation;
     channelStructuredContext?: {

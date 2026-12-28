@@ -435,7 +435,8 @@ describe("web inbound media saves with extension", () => {
     expect(inbound.quote?.body).toBe("");
     expect(inbound.quote?.media).toEqual({ contentType: "image/jpeg", kind: "image" });
     const mediaPath = requireMediaPath(inbound.payload.media?.path);
-    expect(inbound.payload.media).toMatchObject({ source: "quote", messageId: "quoted-image" });
+    expect(inbound.payload.media).toMatchObject({ source: "quote" });
+    expect(inbound.payload.media).not.toHaveProperty("messageId");
     expect(path.extname(mediaPath)).toBe(".jpg");
     expect(saveMediaStreamSpy).toHaveBeenCalled();
     const lastCall = latestSaveMediaStreamCall();

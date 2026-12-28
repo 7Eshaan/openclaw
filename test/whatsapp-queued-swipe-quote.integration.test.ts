@@ -119,11 +119,12 @@ it.each([
           expect(ctx.media).toMatchObject([
             directPhoto
               ? { path: "/tmp/direct-photo.png" }
-              : { path: "/tmp/quoted-photo.png", source: "quote", messageId: "note" },
+              : { path: "/tmp/quoted-photo.png", source: "quote" },
           ]);
           if (directPhoto) {
             expect(ctx.media?.[0]?.source).toBeUndefined();
           }
+          expect(ctx.media?.[0]?.messageId).toBeUndefined();
         }
         const project = () =>
           buildInboundUserContext(ctx, undefined, undefined, replyOptions?.pendingGroupHistory);
@@ -225,7 +226,6 @@ it.each([
               type: "image/png",
               kind: "image",
               source: "quote",
-              messageId: "note",
             };
       }
       await handler(question);
