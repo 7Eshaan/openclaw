@@ -198,7 +198,7 @@ export class GatewayBrowserClient {
   #replyParts?: SessionReplyParts;
   #lastInboundActivityAt: WatchTime & { pipeline?: ReplyWatch; defer?: boolean } = watchTime();
   #silenceCheckedAt = watchTime();
-  #silentSendAt: (WatchTime & { chatSent?: WatchTime; foreground?: true }) | null = null;
+  #silentSendAt: (WatchTime & { chatSent?: WatchTime; first?: "chat" | "read" }) | null = null;
   extendedChatWait = false;
   readonly #unrepeatable = new Set<Promise<unknown>>();
   readonly #awaitingReply = new Map<string, ReplyWatch>();
@@ -776,8 +776,8 @@ export class GatewayBrowserClient {
     if (probe && elapsedMs(probe.started, now) >= probe.expiresAfterMs) {
       if (!wake) {
         const measured = elapsedMs(probe.started, now) < (probe.calibrated ?? 0);
-        const [owner, peer] = [...this.#awaitingReply.values()].filter((r) => r.chat);
-        if (measured && !peer && owner?.kind === "send" && owner === this.#silentSendAt) {
+        const [send, ...others] = this.#awaitingReply.values();
+        if (measured && send?.chat && send.kind === "send" && !others.some((r) => r.chat)) {
           return;
         }
         this.forceReconnect("inbound silence probe timeout");
@@ -794,7 +794,7 @@ export class GatewayBrowserClient {
     } else {
       const first = this.#chatGrant(epoch, !wake);
       const silence = elapsedMs(this.#lastInboundActivityAt, now);
-      const passive = this.#silentSendAt && !this.#silentSendAt.foreground;
+      const passive = this.#silentSendAt && !this.#silentSendAt.first;
       const eligible = first || passive || !this.#client.hasPendingRequests;
       const idle = !wake && this.#replyParts && eligible && silence >= 18_000;
       if (
@@ -813,6 +813,7 @@ export class GatewayBrowserClient {
       const confirmAfterMs = Math.ceil(timeoutMs / 2);
       probe = {
         idle: Boolean(idle && !first && !epoch),
+        calibrated: !wake && (epoch || passive) ? confirmAfterMs + timeoutMs : undefined,
         started: now,
         confirmAfterMs,
         expiresAfterMs: confirmAfterMs + timeoutMs,
@@ -843,7 +844,6 @@ export class GatewayBrowserClient {
           const read = Math.max(INBOUND_SILENCE_PROBE_TIMEOUT_MS, probe.expiresAfterMs);
           probe.recovery = cap > 0 ? Math.min(read, cap) : read;
         } else if (epoch) {
-          probe.calibrated = probe.expiresAfterMs;
           probe.expiresAfterMs = first ? Math.max(1, left) : capMs;
         } else {
           const normal = Math.min(probe.expiresAfterMs, 35_000 - WAKE_REPLY_GRACE_MS - silence);
@@ -1171,14 +1171,14 @@ export class GatewayBrowserClient {
           !options?.background &&
           ((!longOperation && !options?.detachedCommand) || this.#supportsReceipts)
         ) {
-          this.#silentSendAt.foreground = true;
+          const chat = initial || (method === "chat.send" && !options?.detachedCommand);
+          this.#silentSendAt.first ??= chat ? "chat" : "read";
           void (this.#inboundSilenceProbe?.idle && this.#clearInboundSilenceProbe());
           const probe = this.#inboundSilenceProbe;
-          const chatSend = method === "chat.send" && !options?.detachedCommand;
-          if (this.#replyParts && (initial || chatSend)) {
+          if (this.#replyParts && chat) {
             const window = options?.historyWindow;
             const kind = !this.hello || window ? "history" : body?.sessionKey ? "send" : undefined;
-            const granted = kind || this.extendedChatWait;
+            const granted = this.extendedChatWait || (kind && this.#silentSendAt.first === "chat");
             const held =
               this.#lastInboundActivityAt.pipeline?.chat ??
               (probe?.recovery
