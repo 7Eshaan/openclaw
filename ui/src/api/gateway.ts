@@ -800,7 +800,7 @@ export class GatewayBrowserClient {
       if (
         !wake &&
         elapsedMs(this.#lastInboundActivityAt, now) < this.#maxInboundSilenceMs &&
-        !idle &&
+        (!idle || (first?.kind === "send" && this.#lastProbeRoundTripMs >= SLOW_CHAT_RTT_MS)) &&
         (this.#silentSendAt === null ||
           elapsedMs(this.#silentSendAt, now) < UNANSWERED_REQUEST_SILENCE_MS)
       ) {
@@ -845,7 +845,7 @@ export class GatewayBrowserClient {
           probe.recovery = cap > 0 ? Math.min(read, cap) : read;
         } else if (epoch) {
           probe.expiresAfterMs = first ? Math.max(1, left) : capMs;
-        } else {
+        } else if (!wake || first?.kind !== "send" || probe.expiresAfterMs < CHAT_WAIT_MS) {
           const normal = Math.min(probe.expiresAfterMs, 35_000 - WAKE_REPLY_GRACE_MS - silence);
           probe.expiresAfterMs = Math.max(normal, left + INBOUND_SILENCE_CHECK_INTERVAL_MS);
         }
