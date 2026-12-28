@@ -780,11 +780,11 @@ export class GatewayBrowserClient {
     let probe = this.#inboundSilenceProbe;
     const silence = elapsedMs(this.#lastInboundActivityAt, now);
     const expired = this.#replyParts && !this.#awaitingReply.size && silence >= 34_000;
-    if (probe && (expired || elapsedMs(probe.started, now) >= probe.expiresAfterMs)) {
+    const probeMs = probe ? elapsedMs(probe.started, now) : 0;
+    if (probe && (probeMs >= probe.expiresAfterMs || (expired && probe.confirmAfterMs === null))) {
       const active = [...this.#awaitingReply.values()].filter((r) => r.chat);
       const send = active.some((r) => r.kind === "send");
-      const live = elapsedMs(probe.started, now) < probe.span;
-      if (probe.span && (send ? live : active.some((r) => r.window))) {
+      if (probe.span && (send ? probeMs < probe.span : active.some((r) => r.window))) {
         return;
       }
       if (!wake) {
