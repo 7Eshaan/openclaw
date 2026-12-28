@@ -218,7 +218,7 @@ export class EarlyGateway {
       const subscription = await pending;
       const runtime = this.subscriptionRuntime;
       if (!this.active || !runtime || (owns && !live())) {
-        await runtime?.releaseGatewaySessionMessageSubscription(subscription);
+        release = runtime && (() => runtime.releaseGatewaySessionMessageSubscription(subscription));
         throw new Error("Early Gateway retired");
       }
       if (options.includeLiveToolOutput) {
