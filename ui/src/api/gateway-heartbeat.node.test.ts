@@ -80,7 +80,7 @@ async function expectReplacement(ws: MockWebSocket) {
   expect(wsInstances).toHaveLength(2);
 }
 
-function startChat(client: GatewayBrowserClient, method: string) {
+function startChat(client: GatewayBrowserClient, method = "chat.send") {
   const send = { sessionKey: "main", message: "test", idempotencyKey: "single" };
   return method === "chat.send"
     ? client.request(method, send, { timeoutMs: 300_000, resentOnReconnect: true }).catch(asError)
@@ -109,7 +109,7 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     await preloadSessionMessageSubscriptions();
     const initial = { phase: startup ? "reconnecting" : "connected" } as const;
     const { gateway, publish } = harness.createGatewayHarness(client, undefined, { initial });
-    const sessions = harness.createTestSessionCapability(gateway);
+    const { subscribeMessages: subscribe } = harness.createTestSessionCapability(gateway);
     const opening = startup ? await beginPipeline(client) : undefined;
     const pingMs = admission === "ping" ? 4_951 : 0;
     const ws = opening?.ws ?? (await openChat(client, pingMs ? undefined : helloMs, pingMs));
@@ -124,8 +124,7 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     const query = cursor ? { initialHistory: { cursor: "history" } } : openingHistory;
     const started = Date.now();
     const timing = () => expect(options.onRequestTiming);
-    const subscribe = () => sessions.subscribeMessages("main", query, startup).catch(asError);
-    const history = send ? startChat(client, "chat.send") : subscribe();
+    const history = send ? startChat(client) : subscribe("main", query, startup).catch(asError);
     if (opening) {
       await vi.advanceTimersByTimeAsync(helloMs);
       expect(ws.sent).toHaveLength(cursor ? 2 : 1);
@@ -242,8 +241,7 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     const read = () => client.request(method, params, approval ? { timeoutMs: 60_000 } : undefined);
     const later = next === "send" ? startChat(client, "chat.send") : read();
     const laterId = JSON.parse(ws.sent.at(-1)!).id;
-    const deadline = approval ? 58_000 : next === "send" ? 57_000 : 45_000;
-    await vi.advanceTimersByTimeAsync(deadline - 24_001);
+    await vi.advanceTimersByTimeAsync(approval ? 33_999 : next === "send" ? 32_999 : 20_999);
     if (next !== "send") {
       await vi.advanceTimersByTimeAsync(1);
       expect(ws.lastClose).toBeNull();

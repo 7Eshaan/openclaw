@@ -1,8 +1,8 @@
 import {
   ConnectErrorDetailCodes,
   DEFAULT_PREAUTH_HANDSHAKE_TIMEOUT_MS,
-  DEFAULT_GATEWAY_REQUEST_TIMEOUT_MS,
-  GatewayProtocolRequestTimeoutError,
+  DEFAULT_GATEWAY_REQUEST_TIMEOUT_MS as DEFAULT_TIMEOUT_MS,
+  GatewayProtocolRequestTimeoutError as RequestTimeoutError,
   GATEWAY_CLIENT_NAMES,
   GatewayProtocolClient,
   GatewayProtocolRequestError,
@@ -741,7 +741,7 @@ export class GatewayBrowserClient {
     const chat = gap > 3 * INBOUND_SILENCE_CHECK_INTERVAL_MS && at;
     const slept = gap >= SLEEP_LOSES_REQUESTS_MS || (chat && elapsedMs(chat, now) >= CHAT_WAIT_MS);
     const reset = slept || (freshChat && this.#inboundSilenceProbe?.recovery);
-    if (reset || chat) {
+    if (chat || (reset && (freshChat || this.#chatGrant()))) {
       this.#silenceCheckedAt = now;
       void (reset && delete this.#silentSendAt?.chatSent);
       this.#clearInboundSilenceProbe();
@@ -1087,7 +1087,6 @@ export class GatewayBrowserClient {
   }
 
   async #openHistory<T>(method: string, params: unknown, opts: GatewayProtocolRequestOptions) {
-    const timeoutMs = DEFAULT_GATEWAY_REQUEST_TIMEOUT_MS;
     const deadline = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const defer = () => (timer = setTimeout(() => deadline.abort(), UNANSWERED_REQUEST_SILENCE_MS));
@@ -1101,11 +1100,11 @@ export class GatewayBrowserClient {
         historyWindow: (receiving) =>
           receiving || this.extendedChatWait
             ? clearTimeout(timer)
-            : this.#connectionHello && (timer ??= setTimeout(expire, timeoutMs)),
+            : this.#connectionHello && (timer ??= setTimeout(expire, DEFAULT_TIMEOUT_MS)),
       });
     } catch (error) {
       throw deadline.signal.aborted
-        ? new GatewayProtocolRequestTimeoutError({ method, timeoutMs, requestSent: true })
+        ? new RequestTimeoutError({ method, timeoutMs: DEFAULT_TIMEOUT_MS, requestSent: true })
         : error;
     } finally {
       clearTimeout(timer);
@@ -1132,16 +1131,11 @@ export class GatewayBrowserClient {
       method === "sessions.observer.visibility" ||
       method === "sessions.viewers.set";
     const timeoutMs = options?.timeoutMs;
-    if (
-      method === "sessions.messages.subscribe" &&
-      this.#replyParts &&
-      options?.initialHistoryResponseWindow === true &&
-      !options.signal &&
-      !options.background &&
-      timeoutMs === DEFAULT_GATEWAY_REQUEST_TIMEOUT_MS &&
-      isRecord(params) &&
-      isRecord(params.initialHistory)
-    ) {
+    const body = isRecord(params) ? params : undefined;
+    const initial = method === "sessions.messages.subscribe" && body?.initialHistory;
+    const optedIn = options?.initialHistoryResponseWindow === true && !options.background;
+    const normal = timeoutMs === DEFAULT_TIMEOUT_MS && !options?.signal;
+    if (this.#replyParts && optedIn && normal && isRecord(initial)) {
       return this.#openHistory<T>(method, params, options);
     }
     const requestOptions: GatewayProtocolRequestOptions = {
@@ -1162,10 +1156,8 @@ export class GatewayBrowserClient {
         }
         const now = watchTime();
         this.#silentSendAt ??= now;
-        let openingHistory = false;
         if (method === "sessions.messages.subscribe") {
           this.#replyParts?.track(requestId);
-          openingHistory = isRecord(params) && Boolean(params.initialHistory);
         }
         if (
           !options?.background &&
@@ -1175,10 +1167,9 @@ export class GatewayBrowserClient {
           void (this.#inboundSilenceProbe?.idle && this.#clearInboundSilenceProbe());
           const probe = this.#inboundSilenceProbe;
           const chatSend = method === "chat.send" && !options?.detachedCommand;
-          if (this.#replyParts && (openingHistory || chatSend)) {
+          if (this.#replyParts && (initial || chatSend)) {
             const window = options?.historyWindow;
-            const send = isRecord(params) && params.sessionKey;
-            const kind = !this.hello || window ? "history" : send ? "send" : undefined;
+            const kind = !this.hello || window ? "history" : body?.sessionKey ? "send" : undefined;
             const granted = kind || this.extendedChatWait;
             const held =
               this.#lastInboundActivityAt.pipeline?.chat ??

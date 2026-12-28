@@ -26,7 +26,7 @@ export class EarlyGateway {
   private active = true;
   private draining = false;
   private subscription: Promise<GatewaySessionMessageSubscription> | undefined;
-  private claim?: (extend?: boolean) => boolean;
+  private claim?: { live: () => boolean; owns: () => boolean; historyMatches: boolean };
   private subscriptionRuntime:
     | typeof import("../lib/sessions/session-message-subscriptions.runtime.ts")
     | undefined;
@@ -65,7 +65,7 @@ export class EarlyGateway {
         this.owner?.onHello?.(hello, this.earlyCatalog);
       },
       onEvent: (event) => {
-        if (!this.active || (this.draining && !this.events.length && this.claim?.())) {
+        if (!this.active || (this.draining && !this.events.length && this.claim?.live())) {
           this.owner?.onEvent?.(event);
         } else if (this.events.length >= MAX_BOOT_EVENTS) {
           this.fallback();
@@ -192,7 +192,7 @@ export class EarlyGateway {
   }
 
   async takeSubscription(key: string, options: SubscriptionOptions, owns?: () => boolean) {
-    if (!this.active) {
+    if (!this.active || this.finishNavigation()) {
       return null;
     }
     if (globalThis.location?.href !== this.location) {
@@ -207,12 +207,12 @@ export class EarlyGateway {
     const pending = this.subscription;
     this.subscription = undefined;
     if (!pending) {
-      this.claim = live() && !this.claim?.() ? undefined : this.claim;
+      this.claim = live() && !this.claim?.live() ? undefined : this.claim;
       this.drain();
       return null;
     }
     const historyMatches = JSON.stringify(options.initialHistory) === JSON.stringify(this.history);
-    this.claim = this.owner && owns ? (extend) => (!extend || historyMatches) && live() : undefined;
+    this.claim = this.owner && owns ? { live, owns, historyMatches } : undefined;
     const release: GatewaySessionMessageSubscription[] = [];
     try {
       const subscription = await pending;
@@ -222,7 +222,7 @@ export class EarlyGateway {
         throw new Error("Early Gateway retired");
       }
       if (options.includeLiveToolOutput) {
-        void (this.claim?.() && this.drain());
+        void (this.claim?.live() && this.drain());
         release.push(subscription);
         const upgraded = await runtime
           .getGatewaySessionMessageSubscriptionCoordinator(this.client)
@@ -232,7 +232,7 @@ export class EarlyGateway {
           });
         if (
           !this.active ||
-          this.claim?.() === false ||
+          this.claim?.live() === false ||
           (upgraded.approvalReplay !== undefined && !this.retain(upgraded.approvalReplay))
         ) {
           release.push(upgraded);
@@ -259,7 +259,7 @@ export class EarlyGateway {
     }
     this.draining = true;
     const next = () => {
-      if (!this.active || this.claim?.() === false) {
+      if (!this.active || this.claim?.live() === false) {
         return;
       }
       const event = this.events.shift();
@@ -280,10 +280,19 @@ export class EarlyGateway {
     queueMicrotask(next);
   }
 
+  private finishNavigation() {
+    if (globalThis.location?.href !== this.location && this.claim?.owns()) {
+      this.claim = undefined;
+      this.drain();
+      return true;
+    }
+    return false;
+  }
+
   private expire = () =>
-    this.subscriptionRuntime && this.claim?.(true)
+    this.subscriptionRuntime && this.claim?.historyMatches && this.claim.live()
       ? (this.timeout = setTimeout(this.expire, 1_000))
-      : this.fallback();
+      : this.finishNavigation() || this.fallback();
 
   private fallback() {
     if (!this.active) {
