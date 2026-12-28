@@ -197,6 +197,7 @@ export class GatewayBrowserClient {
   #connectionHello: GatewayHelloOk | null = null;
   #replyParts?: SessionReplyParts;
   #lastInboundActivityAt: WatchTime & { pipeline?: ReplyWatch; defer?: boolean } = watchTime();
+  #shownAt: WatchTime | undefined = this.#lastInboundActivityAt;
   #silenceCheckedAt = watchTime();
   #silentSendAt: (WatchTime & { chatSent?: WatchTime; first?: true | WatchTime }) | null = null;
   #slowChat = false;
@@ -760,6 +761,7 @@ export class GatewayBrowserClient {
       return;
     }
     if (typeof document !== "undefined" && document.visibilityState !== "visible") {
+      this.#shownAt = undefined;
       this.#clearInboundSilenceProbe();
       return;
     }
@@ -778,13 +780,13 @@ export class GatewayBrowserClient {
       return;
     }
     let probe = this.#inboundSilenceProbe;
-    const silence = elapsedMs(this.#lastInboundActivityAt, now);
-    const expired = this.#replyParts && !this.#awaitingReply.size && silence >= 34_000;
-    const probeMs = probe ? elapsedMs(probe.started, now) : 0;
-    if (probe && (probeMs >= probe.expiresAfterMs || (expired && probe.confirmAfterMs === null))) {
+    const gapMs = elapsedMs(this.#lastInboundActivityAt, now);
+    const idleMs = this.#replyParts ? Math.min(gapMs, elapsedMs((this.#shownAt ??= now), now)) : 0;
+    const age = probe ? elapsedMs(probe.started, now) : 0;
+    if (probe && (age >= probe.expiresAfterMs || (idleMs >= 34_000 && !this.#awaitingReply.size))) {
       const active = [...this.#awaitingReply.values()].filter((r) => r.chat);
       const send = active.some((r) => r.kind === "send");
-      if (probe.span && (send ? probeMs < probe.span : active.some((r) => r.window))) {
+      if (probe.span && (send ? age < probe.span : active.some((r) => r.window))) {
         return;
       }
       if (!wake) {
@@ -802,8 +804,7 @@ export class GatewayBrowserClient {
     } else {
       const rpc = this.#chatGrant(epoch, !wake);
       const quiet = this.#silentSendAt ? !this.#silentSendAt.first : rpc;
-      const eligible = quiet || !this.#client.hasPendingRequests;
-      const idle = !wake && this.#replyParts && eligible && silence >= 18_000;
+      const idle = !wake && idleMs >= 18_000 && (quiet || !this.#client.hasPendingRequests);
       if (
         !wake &&
         elapsedMs(this.#lastInboundActivityAt, now) < this.#maxInboundSilenceMs &&
@@ -819,7 +820,7 @@ export class GatewayBrowserClient {
       );
       const confirmAfterMs = Math.ceil(timeoutMs / 2);
       probe = {
-        idle: Boolean(idle && !rpc && !epoch),
+        idle: idle && !rpc && !epoch,
         span: this.#lastProbeRoundTripMs >= SLOW_RTT_MS ? confirmAfterMs + timeoutMs : 0,
         started: now,
         confirmAfterMs,
@@ -839,10 +840,10 @@ export class GatewayBrowserClient {
       }
       const start = epoch ?? (rpc?.window && !rpc.chat ? this.#lastInboundActivityAt : rpc);
       if (start) {
-        const age = rpc?.chat ? elapsedMs(rpc, now) - INBOUND_SILENCE_CHECK_INTERVAL_MS : 0;
-        const remaining = CHAT_WAIT_MS - Math.max(elapsedMs(start, now), age);
+        const requestAge = rpc?.chat ? elapsedMs(rpc, now) - INBOUND_SILENCE_CHECK_INTERVAL_MS : 0;
+        const remaining = CHAT_WAIT_MS - Math.max(elapsedMs(start, now), requestAge);
         const warm = rpc && rpc === this.#lastInboundActivityAt.pipeline;
-        const left = warm ? Math.max(remaining, DEFAULT_TIMEOUT_MS - silence) : remaining;
+        const left = warm ? Math.max(remaining, DEFAULT_TIMEOUT_MS - gapMs) : remaining;
         const capMs = Math.min(probe.expiresAfterMs, CHAT_WAIT_MS - UNANSWERED_REQUEST_SILENCE_MS);
         if (slept || (wake && epoch && left > 0)) {
           const cap = left + 2 * INBOUND_SILENCE_CHECK_INTERVAL_MS;
@@ -853,7 +854,7 @@ export class GatewayBrowserClient {
         } else if (epoch) {
           probe.expiresAfterMs = rpc ? Math.max(1, left) : capMs;
         } else {
-          const normal = Math.min(probe.expiresAfterMs, 35_000 - WAKE_REPLY_GRACE_MS - silence);
+          const normal = Math.min(probe.expiresAfterMs, 35_000 - WAKE_REPLY_GRACE_MS - gapMs);
           probe.expiresAfterMs = Math.max(normal, left + INBOUND_SILENCE_CHECK_INTERVAL_MS);
         }
       }
@@ -1116,9 +1117,8 @@ export class GatewayBrowserClient {
       method === "sessions.viewers.set";
     const timeoutMs = options?.timeoutMs;
     const body = isRecord(params) ? params : undefined;
-    const initial = method === "sessions.messages.subscribe" && body?.initialHistory;
-    const optIn =
-      options?.initialHistoryResponseWindow === true && !options.background && !options.signal;
+    const query = method === "sessions.messages.subscribe" && body?.initialHistory;
+    const mode = !options?.background && !options?.signal && options?.initialHistoryResponseWindow;
     let window: Deadline | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const requestOptions: GatewayProtocolRequestOptions = {
@@ -1146,7 +1146,7 @@ export class GatewayBrowserClient {
           !options?.background &&
           ((!longOperation && !options?.detachedCommand) || this.#supportsReceipts)
         ) {
-          const chat = initial || (method === "chat.send" && !options?.detachedCommand);
+          const chat = query || (method === "chat.send" && !options?.detachedCommand);
           const extended = this.#slowChat && (timeoutMs ?? 0) >= FIRST_REPLY_TIMEOUT_MS;
           const first = (this.#silentSendAt.first ??= chat || extended ? true : { ...now });
           void (this.#inboundSilenceProbe?.idle && this.#clearInboundSilenceProbe());
@@ -1177,7 +1177,7 @@ export class GatewayBrowserClient {
         options?.onSent?.(requestId);
       },
     };
-    if (this.#replyParts && optIn && timeoutMs === DEFAULT_TIMEOUT_MS && isRecord(initial)) {
+    if (this.#replyParts && mode === true && timeoutMs === DEFAULT_TIMEOUT_MS && isRecord(query)) {
       const deadline = new AbortController();
       Object.assign(requestOptions, { timeoutMs: FIRST_REPLY_TIMEOUT_MS, signal: deadline.signal });
       const abort = () => deadline.abort();
