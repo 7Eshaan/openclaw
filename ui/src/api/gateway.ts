@@ -747,7 +747,7 @@ export class GatewayBrowserClient {
       void ((expired || (reset && this.#chatGrant())) && delete this.#silentSendAt?.chatSent);
       this.#clearInboundSilenceProbe();
     }
-    return slept;
+    return { slept, calibrated: !chat && !slept && this.#lastProbeRoundTripMs >= SLOW_CHAT_RTT_MS };
   }
 
   checkInboundSilence(wake?: boolean): void {
@@ -767,19 +767,19 @@ export class GatewayBrowserClient {
     }
     const epoch = this.#silentSendAt?.chatSent ?? this.#lastInboundActivityAt.pipeline?.chat;
     const dial = this.#inboundSilenceProbe ? WAKE_DIAL_TIMEOUT_MS : UNANSWERED_REQUEST_SILENCE_MS;
-    const slept = wake && this.#checkSleepGap(now, false, epoch);
+    const { slept, calibrated = true } = wake ? this.#checkSleepGap(now, false, epoch) : {};
     if (this.#firstReplyTimer === undefined && this.#awaitingReply.size > 0) {
       this.forceReconnect("gateway first reply timeout");
       return;
     }
     let probe = this.#inboundSilenceProbe;
     if (probe && elapsedMs(probe.started, now) >= probe.expiresAfterMs) {
+      const measured = elapsedMs(probe.started, now) < (probe.calibrated ?? 0);
+      const [send, ...others] = this.#awaitingReply.values();
+      if (measured && send?.chat && send.kind === "send" && !others.some((r) => r.chat)) {
+        return;
+      }
       if (!wake) {
-        const measured = elapsedMs(probe.started, now) < (probe.calibrated ?? 0);
-        const [send, ...others] = this.#awaitingReply.values();
-        if (measured && send?.chat && send.kind === "send" && !others.some((r) => r.chat)) {
-          return;
-        }
         this.forceReconnect("inbound silence probe timeout");
         return;
       }
@@ -813,7 +813,7 @@ export class GatewayBrowserClient {
       const confirmAfterMs = Math.ceil(timeoutMs / 2);
       probe = {
         idle: Boolean(idle && !first && !epoch),
-        calibrated: !wake && (epoch || passive) ? confirmAfterMs + timeoutMs : undefined,
+        calibrated: calibrated && (epoch || passive) ? confirmAfterMs + timeoutMs : undefined,
         started: now,
         confirmAfterMs,
         expiresAfterMs: confirmAfterMs + timeoutMs,
