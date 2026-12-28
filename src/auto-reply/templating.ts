@@ -1,3 +1,4 @@
+import type { AttachmentContextBlock } from "../../packages/media-understanding-common/src/format.js";
 import type {
   MediaUnderstandingDecision,
   MediaUnderstandingOutput,
@@ -218,6 +219,7 @@ export type MsgContext = Partial<CanonicalInboundText> & {
   MediaUnderstanding?: MediaUnderstandingOutput[];
   MediaUnderstandingDecisions?: MediaUnderstandingDecision[];
   MediaUnderstandingTranscriptText?: string;
+  MediaUnderstandingContextBlocks?: AttachmentContextBlock[];
   LinkUnderstanding?: string[];
   Prompt?: string;
   MaxChars?: number;

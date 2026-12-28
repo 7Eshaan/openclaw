@@ -2,7 +2,6 @@ import { normalizeOptionalString } from "@openclaw/normalization-core/string-coe
 import pMap from "p-map";
 import type { ActiveMediaModel } from "../../packages/media-understanding-common/src/active-model.js";
 import {
-  applyAttachmentMarkerBudget,
   type AttachmentContextBlock,
   formatAudioTranscriptForDisplay,
   formatAudioTranscripts,
@@ -309,25 +308,16 @@ export async function applyMediaUnderstanding(params: {
         return [];
       }
       const text = disposition ? renderMediaAttachmentDisposition(capability, disposition) : null;
-      return text ? [{ text, consumesMarkerBudget: true }] : [];
+      return text ? [{ text, consumesMarkerBudget: true, attachmentIndex: attachment.index }] : [];
     });
-    const contextBlocks = applyAttachmentMarkerBudget([...fileContext.blocks, ...mediaMarkers]);
+    const contextBlocks = [...fileContext.blocks, ...mediaMarkers];
     if (outputs.length > 0 || contextBlocks.length > 0) {
-      const fileSuffix = contextBlocks.length > 0 ? contextBlocks.join("\n\n").trim() : undefined;
-      const enrich = (body?: string, suffix = fileSuffix) => {
-        const formatted = formatMediaUnderstandingBody({ body, outputs });
-        if (!suffix) {
-          return formatted;
-        }
-        const base = typeof formatted === "string" ? formatted.trim() : "";
-        return base ? `${base}\n\n${suffix}`.trim() : suffix;
-      };
+      ctx.MediaUnderstandingContextBlocks = contextBlocks;
+      const enrich = (body?: string, blocks = contextBlocks) =>
+        formatMediaUnderstandingBody({ body, outputs, contextBlocks: blocks });
       const agentBody = ctx.agentText ?? ctx.BodyForAgent ?? ctx.Body;
       if (mediaMarkers.length > 0 && ctx.MediaUnderstandingTranscriptText === undefined) {
-        ctx.MediaUnderstandingTranscriptText = enrich(
-          agentBody,
-          applyAttachmentMarkerBudget(fileContext.blocks).join("\n\n"),
-        );
+        ctx.MediaUnderstandingTranscriptText = enrich(agentBody, fileContext.blocks);
       }
       ctx.agentText = enrich(agentBody);
       ctx.Body = enrich(ctx.Body);
