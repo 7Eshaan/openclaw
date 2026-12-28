@@ -794,8 +794,8 @@ export class GatewayBrowserClient {
     } else {
       const first = this.#chatGrant(epoch, !wake);
       const silence = elapsedMs(this.#lastInboundActivityAt, now);
-      const passive = this.#silentSendAt && !this.#silentSendAt.first;
-      const eligible = first || passive || !this.#client.hasPendingRequests;
+      const quiet = this.#silentSendAt ? !this.#silentSendAt.first : first;
+      const eligible = quiet || !this.#client.hasPendingRequests;
       const idle = !wake && this.#replyParts && eligible && silence >= 18_000;
       if (
         !wake &&
