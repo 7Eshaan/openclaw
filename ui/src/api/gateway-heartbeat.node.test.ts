@@ -81,8 +81,9 @@ async function expectReplacement(ws: MockWebSocket) {
 }
 
 function startChat(client: GatewayBrowserClient, method: string) {
+  const send = { sessionKey: "main", message: "test", idempotencyKey: "single" };
   return method === "chat.send"
-    ? client.request(method, { idempotencyKey: "single" }, { timeoutMs: 300_000 }).catch(asError)
+    ? client.request(method, send, { timeoutMs: 300_000, resentOnReconnect: true }).catch(asError)
     : coordinator(client.sessionMessageRequests).acquire("main", openingHistory).catch(asError);
 }
 
@@ -208,6 +209,7 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     client.stop();
   });
 
+  const wakeIf = (c: GatewayBrowserClient, due: boolean) => due && c.checkInboundSilence(true);
   const offsets = [-2, -1, 4_000, 4_999, 5_001, 17_000, 17_001];
   const joins = ["chat.send", subscribeMethod].flatMap((method) =>
     [0, 8_000].flatMap((ping) => offsets.map((at) => [method, ping, at] as const)),
@@ -217,13 +219,12 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     const ws = await openChat(client, 2_400, pingMs);
     const before = probes(ws).length;
     const earlier = client.request("sessions.list", {}, { timeoutMs: 60_000 }).catch(() => {});
-    const wakeAt = (offset: number) => at === offset && client.checkInboundSilence(true);
-    wakeAt(-1);
+    wakeIf(client, at === -1);
     await vi.advanceTimersByTimeAsync(at < 0 ? at + 2 : at);
     const started = at === -1 ? 1 : at < 5_000 ? 0 : at < 17_000 ? 1 : 2;
     expect(probes(ws)).toHaveLength(before + started);
     const first = startChat(client, method);
-    wakeAt(-2);
+    wakeIf(client, at === -2);
     await vi.advanceTimersByTimeAsync(12_000);
     const second = startChat(client, method === "chat.send" ? subscribeMethod : "chat.send");
     await vi.advanceTimersByTimeAsync(at === 17_001 ? 21_998 : 20_999);
@@ -242,9 +243,7 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     ws.emitMessage(gatewaySuccessFrame(id, {}));
     expect(await earlier).toEqual({});
     const approval = next === "approval" || next === "probing";
-    if (next === "probing") {
-      client.checkInboundSilence(true);
-    }
+    wakeIf(client, next === "probing");
     const method = approval ? subscribeMethod : "sessions.list";
     const params = approval ? { key: "main", includeApprovals: true } : {};
     const later =

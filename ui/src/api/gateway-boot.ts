@@ -280,12 +280,10 @@ export class EarlyGateway {
     queueMicrotask(next);
   }
 
-  private expire(eligible = !this.draining) {
-    if (!eligible || !this.subscriptionRuntime || !this.claim?.(true)) {
-      return this.fallback();
-    }
-    this.timeout = setTimeout(() => this.expire(true), 1_000);
-  }
+  private expire = () =>
+    this.subscriptionRuntime && this.claim?.(true)
+      ? (this.timeout = setTimeout(this.expire, 1_000))
+      : this.fallback();
 
   private fallback() {
     if (!this.active) {
