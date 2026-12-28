@@ -783,7 +783,9 @@ export class GatewayBrowserClient {
     const gapMs = elapsedMs(this.#lastInboundActivityAt, now);
     const idleMs = this.#replyParts ? Math.min(gapMs, elapsedMs((this.#shownAt ??= now), now)) : 0;
     const age = probe ? elapsedMs(probe.started, now) : 0;
-    if (probe && (age >= probe.expiresAfterMs || (idleMs >= 34_000 && !this.#awaitingReply.size))) {
+    const delay = Math.max(1_000, Math.min(18_000, 31_000 - this.#lastProbeRoundTripMs));
+    const limit = probe?.idle && delay === 18_000 ? 33_000 : 34_000;
+    if (probe && (age >= probe.expiresAfterMs || (idleMs >= limit && !this.#awaitingReply.size))) {
       const active = [...this.#awaitingReply.values()].filter((r) => r.chat);
       const send = active.some((r) => r.kind === "send");
       if (probe.span && (send ? age < probe.span : active.some((r) => r.window))) {
@@ -804,7 +806,7 @@ export class GatewayBrowserClient {
     } else {
       const rpc = this.#chatGrant(epoch, !wake);
       const quiet = this.#silentSendAt ? !this.#silentSendAt.first : rpc;
-      const idle = !wake && idleMs >= 18_000 && (quiet || !this.#client.hasPendingRequests);
+      const idle = !wake && idleMs >= delay && (quiet || !this.#client.hasPendingRequests);
       if (
         !wake &&
         elapsedMs(this.#lastInboundActivityAt, now) < this.#maxInboundSilenceMs &&
@@ -816,7 +818,7 @@ export class GatewayBrowserClient {
       }
       const timeoutMs = Math.max(
         INBOUND_SILENCE_PROBE_TIMEOUT_MS,
-        Math.min(this.#maxInboundSilenceMs, idle && !rpc ? 0 : 3 * this.#lastProbeRoundTripMs),
+        Math.min(this.#maxInboundSilenceMs, 3 * this.#lastProbeRoundTripMs),
       );
       const confirmAfterMs = Math.ceil(timeoutMs / 2);
       probe = {
