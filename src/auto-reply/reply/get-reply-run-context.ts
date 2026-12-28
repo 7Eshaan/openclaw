@@ -755,9 +755,14 @@ export async function prepareReplyRunContext(params: RunPreparedReplyParams) {
     const readEditedBodies =
       ((lifecycle?.admission === "exclusive" && read) ||
         (pendingGroupHistory?.replyTarget &&
-          sessionCtx.MediaUnderstanding?.some(
+          (sessionCtx.MediaUnderstanding?.some(
             (output) => sessionCtx.media?.[output.attachmentIndex]?.source === "quote",
-          ))) &&
+          ) ||
+            sessionCtx.MediaUnderstandingContextBlocks?.some(
+              (block) =>
+                block.attachmentIndex !== undefined &&
+                sessionCtx.media?.[block.attachmentIndex]?.source === "quote",
+            )))) &&
       inboundEventKind !== "room_event" &&
       !isBareSessionReset
         ? async (omittedMediaIndexes?: ReadonlySet<number>) => {
@@ -772,20 +777,29 @@ export async function prepareReplyRunContext(params: RunPreparedReplyParams) {
             const outputs = originalOutputs.filter(
               (output) => !omittedMediaIndexes?.has(output.attachmentIndex),
             );
-            const unchanged = latest === raw && outputs.length === originalOutputs.length;
-            const render = (body: string, selected = outputs) =>
+            const originalBlocks = sessionCtx.MediaUnderstandingContextBlocks ?? [];
+            const blocks = originalBlocks.filter(
+              (block) =>
+                block.attachmentIndex === undefined ||
+                !omittedMediaIndexes?.has(block.attachmentIndex),
+            );
+            const unchanged =
+              latest === raw &&
+              outputs.length === originalOutputs.length &&
+              blocks.length === originalBlocks.length;
+            const render = (body: string, selected = outputs, contextBlocks = blocks) =>
               normalizeInboundTextNewlines(
-                formatMediaUnderstandingBody({ body, outputs: selected }),
+                formatMediaUnderstandingBody({ body, outputs: selected, contextBlocks }),
               );
-            const original = render(raw, originalOutputs);
-            const body = render(latest);
             const pages = sessionCtx.LinkUnderstanding?.length
               ? normalizeInboundTextNewlines(`\n\n${sessionCtx.LinkUnderstanding.join("\n")}`)
               : undefined;
             const retainedPages = normalizeInboundTextNewlines(
               latest === raw ? (pages?.trim() ?? "") : (params.selectPreparedLinks?.(latest) ?? ""),
             );
-            const replace = (prepared: string) => {
+            const replace = (prepared: string, includeContext = true) => {
+              const original = render(raw, originalOutputs, includeContext ? originalBlocks : []);
+              const body = render(latest, outputs, includeContext ? blocks : []);
               const text = normalizeInboundTextNewlines(prepared);
               if (unchanged) {
                 return text;
@@ -839,7 +853,7 @@ export async function prepareReplyRunContext(params: RunPreparedReplyParams) {
                     .join("\n\n");
                 }
               }
-              return replace(ctx.MediaUnderstandingTranscriptText);
+              return replace(ctx.MediaUnderstandingTranscriptText, false);
             };
             const transcriptText = rebuildTranscript();
             if (agentText === undefined || transcriptText === undefined) {

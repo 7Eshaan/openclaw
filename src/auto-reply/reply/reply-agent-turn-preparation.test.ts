@@ -497,7 +497,6 @@ it("uses admission-time session generation, model lock, policy, and goal context
     currentInboundContext: { text: "stale goal" },
     originatingChatType: "group",
   });
-  queued.controllerClaim = { sources: [queued] } as never;
   queued.refreshQueuedMessage = async (prompt) => ({
     prompt,
     transcriptPrompt: prompt,

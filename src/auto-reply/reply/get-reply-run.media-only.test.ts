@@ -1550,6 +1550,9 @@ describe("runPreparedReply media-only handling", () => {
     "described",
     "described-mixed",
     "described-edited",
+    "notice",
+    "notice-mixed",
+    "notice-valid",
   ] as const;
   it.each(quotedMediaCases)("projects quoted attachments before %s persistence", async (mode) => {
     const key = `withdrawn-media-${mode}`;
@@ -1587,8 +1590,10 @@ describe("runPreparedReply media-only handling", () => {
     };
     const described =
       mode === "described" || mode === "described-mixed" || mode === "described-edited";
-    const mixed = mode === "described-mixed";
-    const raw = "Describe this. Keep [Image] in my text.";
+    const notice = mode === "notice" || mode === "notice-mixed" || mode === "notice-valid";
+    const mixed = mode === "described-mixed" || mode === "notice-mixed";
+    const marker = "[Image attachment could not be analyzed]";
+    const raw = "Describe this. Keep [Image] in my text." + (notice ? `\n\n${marker}` : "");
     const media = [
       quoted,
       ...(mixed ? [{ path: "/tmp/retained-photo.png", contentType: "image/png" }] : []),
@@ -1622,19 +1627,49 @@ describe("runPreparedReply media-only handling", () => {
         recentHistoryImages: [],
       });
     }
+    const input = turn(
+      body,
+      {
+        OriginatingChannel: "whatsapp",
+        OriginatingTo: "group@g.us",
+        ChatType: "group",
+        RawBody: raw,
+        CommandBody: raw,
+      },
+      { Provider: "whatsapp", media, MediaUnderstanding: outputs },
+      { media, MediaUnderstanding: outputs },
+    );
+    if (notice) {
+      const { applyMediaUnderstanding } = await import("../../media-understanding/apply.js");
+      const runner = await import("../../media-understanding/runner.js");
+      const runCapability = vi
+        .spyOn(runner, "runCapability")
+        .mockImplementation(async ({ capability }) => ({
+          decision: {
+            capability,
+            outcome: "failed",
+            attachments: [],
+            attachmentDispositions:
+              capability === "image"
+                ? {
+                    0: { kind: "failed" },
+                    ...(mixed ? { 1: { kind: "failed" as const, status: 503 } } : {}),
+                  }
+                : {},
+          },
+          outputs: [],
+        }));
+      try {
+        await applyMediaUnderstanding({ ctx: input.ctx, cfg: {} });
+      } finally {
+        runCapability.mockRestore();
+      }
+      expect(input.ctx.agentText?.split(marker)).toHaveLength(3);
+      expect(input.ctx.MediaUnderstanding).toEqual([]);
+      Object.assign(input.sessionCtx, input.ctx, { BodyStripped: input.ctx.agentText });
+    }
     await runPrepared({
-      ...turn(
-        body,
-        {
-          OriginatingChannel: "whatsapp",
-          OriginatingTo: "group@g.us",
-          ChatType: "group",
-          RawBody: raw,
-          CommandBody: raw,
-        },
-        { Provider: "whatsapp", media, MediaUnderstanding: outputs },
-        { media, MediaUnderstanding: outputs },
-      ),
+      ...input,
       sessionKey: key,
       abortedLastRun: mode === "described-edited",
       opts:
@@ -1652,7 +1687,27 @@ describe("runPreparedReply media-only handling", () => {
     const recorder = expectDefined(source.userTurnTranscriptRecorder, "quoted input recorder");
     await recorder.resolveMessage();
     expect(source.images ?? []).toEqual(described ? [] : [image]);
-    withdrawn = mode !== "captionless";
+    withdrawn = mode !== "captionless" && mode !== "notice-valid";
+    if (notice) {
+      const refreshed = await source.refreshQueuedMessage?.(source.prompt);
+      const recorded = await recorder.resolveMessage();
+      expect(refreshed?.prompt?.split(marker)).toHaveLength(mode === "notice-valid" ? 3 : 2);
+      expect(refreshed?.prompt).toContain(raw);
+      expect(recorded?.content).toBe(raw);
+      if (mixed) {
+        expect(refreshed?.prompt).toContain("[Image attachment could not be analyzed (HTTP 503)]");
+        expect(JSON.stringify(recorded)).toContain("retained-photo.png");
+      }
+      if (withdrawn) {
+        expect(refreshed?.attachments?.images).toEqual([]);
+        expect(refreshed?.prompt).not.toContain("alice-photo.png");
+        expect(JSON.stringify(recorded)).not.toContain("alice-photo.png");
+      } else {
+        expect(source.images).toEqual([image]);
+        expect(refreshed?.prompt).toContain("alice-photo.png");
+      }
+      return;
+    }
     if (mode === "captionless" || mode === "direct") {
       await source.refreshQueuedMessage?.(source.prompt);
       expect(source.images).toEqual([image]);
