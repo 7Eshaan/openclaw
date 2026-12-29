@@ -429,7 +429,9 @@ export class GatewayBrowserClient {
         }
       },
       onRequestTiming: (timing) => {
-        this.#lastInboundActivityAt.defer ||= timing.ok && timing.durationMs >= SLOW_RTT_MS;
+        const slow = timing.ok && timing.durationMs >= SLOW_RTT_MS;
+        this.#lastInboundActivityAt.defer ||= slow;
+        this.#slowChat ||= timing.method === "connect" && slow;
         const waiting = this.#awaitingReply.get(timing.id);
         delete waiting?.chat;
         const aborted = timing.errorCode === "CLIENT_ABORTED" && waiting && !waiting.window;
@@ -440,11 +442,9 @@ export class GatewayBrowserClient {
         this.#opts.onRequestTiming?.(timing);
       },
       traceRequest: traceGatewayRequest,
-      onTiming: ({ phase, phaseDurationMs }) => {
+      onTiming: ({ phase }) => {
         if (phase === "request-sent") {
           this.#connectDispatch.resolve(true);
-        } else if (phase === "hello") {
-          this.#slowChat = phaseDurationMs >= SLOW_RTT_MS;
         }
       },
       onCallbackError: (label, error) => console.error(`[gateway] ${label} handler error:`, error),
@@ -775,6 +775,7 @@ export class GatewayBrowserClient {
     const epoch = this.#silentSendAt?.chatSent ?? this.#lastInboundActivityAt.pipeline?.chat;
     const dial = this.#inboundSilenceProbe ? WAKE_DIAL_TIMEOUT_MS : UNANSWERED_REQUEST_SILENCE_MS;
     const slept = wake && this.#checkSleepGap(now, false, epoch);
+    void (wake && this.#replyParts && this.#firstReplyTimer && this.#armFirstReplyTimer());
     if (this.#firstReplyTimer === undefined && this.#awaitingReply.size > 0) {
       this.forceReconnect("gateway first reply timeout");
       return;
@@ -1186,7 +1187,7 @@ export class GatewayBrowserClient {
       const expire = () =>
         this.#inboundSilenceProbe || this.#lastInboundActivityAt.defer ? defer() : abort();
       window = (arm) =>
-        !arm || this.#slowChat
+        !arm || this.#lastProbeRoundTripMs >= SLOW_RTT_MS
           ? clearTimeout(timer)
           : this.#connectionHello && (timer ??= setTimeout(expire, DEFAULT_TIMEOUT_MS));
     }
