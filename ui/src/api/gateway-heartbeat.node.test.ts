@@ -201,16 +201,26 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     client.stop();
   });
 
-  it("recovers a silent opening after wake when a repeatable list refresh joins", async () => {
+  it.each(["before sleep", "during wake"])("recovers a silent chat opened %s", async (when) => {
     const client = createClient(webchat);
     const ws = await openChat(client, 30, 100);
+    const wake = () => {
+      vi.setSystemTime(Date.now() + 20_000);
+      client.checkInboundSilence(true);
+    };
+    if (when === "during wake") {
+      wake();
+      await vi.advanceTimersByTimeAsync(500);
+    }
     const opening = startChat(client, subscribeMethod);
     await vi.advanceTimersByTimeAsync(1);
     expect(JSON.parse(ws.sent.at(-1)!).method).toBe(subscribeMethod);
-    vi.setSystemTime(Date.now() + 20_000);
-    client.checkInboundSilence(true);
-    const list = client.request("sessions.list", { limit: 1 }).catch(asError);
-    await vi.advanceTimersByTimeAsync(500);
+    let list: Promise<unknown> | undefined;
+    if (when === "before sleep") {
+      wake();
+      list = client.request("sessions.list", { limit: 1 }).catch(asError);
+      await vi.advanceTimersByTimeAsync(500);
+    }
     const dial = wsInstances[1];
     assert.isDefined(dial);
     dial.emitConnectChallenge("wake");

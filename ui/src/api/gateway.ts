@@ -772,7 +772,12 @@ export class GatewayBrowserClient {
     const epoch = this.#silentSendAt?.chatSent ?? this.#lastInboundActivityAt.pipeline?.chat;
     const dial = this.#inboundSilenceProbe ? WAKE_DIAL_TIMEOUT_MS : UNANSWERED_REQUEST_SILENCE_MS;
     const slept = wake && this.#checkSleepGap(now, false, epoch);
-    void (wake && this.#replyParts && this.#firstReplyTimer && this.#armFirstReplyTimer());
+    if (wake) {
+      this.#silenceCheckedAt = now;
+      if (this.#replyParts && this.#firstReplyTimer) {
+        this.#armFirstReplyTimer();
+      }
+    }
     const flowing = elapsedMs(this.#lastPart, now) < 5_000 && this.#replyParts?.receivingId();
     const due = !this.#firstReplyTimer && [...this.#awaitingReply].find(([id]) => id !== flowing);
     if (due && elapsedMs(due[1], now) >= FIRST_REPLY_TIMEOUT_MS) {
@@ -837,8 +842,8 @@ export class GatewayBrowserClient {
       if (
         wake &&
         (!oldestRequest ||
-          elapsedMs(oldestRequest, now) < INBOUND_SILENCE_CHECK_INTERVAL_MS ||
-          slept)
+          slept ||
+          (!rpc && elapsedMs(oldestRequest, now) < INBOUND_SILENCE_CHECK_INTERVAL_MS))
       ) {
         void this.#replaceSilentSocket(probe);
       }
@@ -909,9 +914,9 @@ export class GatewayBrowserClient {
     })?.[1];
   }
   #mayReplaceEarly(probe: SilenceProbe): boolean {
-    const at = this.#silentSendAt?.chatSent;
-    const busy = this.#unrepeatable.size || (at && this.#chatGrant(at)) || this.#chatGrant("live");
-    return !busy && this.#inboundSilenceProbe === probe;
+    return (
+      this.#inboundSilenceProbe === probe && !this.#unrepeatable.size && !this.#chatGrant("live")
+    );
   }
 
   async #replaceSilentSocket(probe: SilenceProbe): Promise<void> {
@@ -1160,8 +1165,9 @@ export class GatewayBrowserClient {
             const last = this.#lastInboundActivityAt;
             const grant = this.#chatGrant(probe?.recovery ? "live" : undefined);
             const held = last.pipeline?.chat ?? (grant && (probe?.recovery ? grant.chat : last));
-            this.#checkSleepGap(now, !held && !this.#silentSendAt.chatSent);
-            if (!held && probe && !probe.abort.signal.aborted && !this.#silentSendAt.chatSent) {
+            const fresh = !held && !this.#silentSendAt.chatSent;
+            this.#checkSleepGap(now, fresh && (!probe || this.#slow || kind !== "read"));
+            if (fresh && probe && !probe.abort.signal.aborted) {
               const cap = elapsedMs(probe.started, granted || now) + CHAT_WAIT_MS;
               probe.expiresAfterMs = granted ? cap : Math.min(probe.expiresAfterMs, cap);
             }
