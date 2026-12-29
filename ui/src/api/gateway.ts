@@ -264,7 +264,7 @@ export class GatewayBrowserClient {
           if (frame === false) {
             this.#lastInboundActivityAt = this.#silentSendAt = watchTime();
             const watch = this.#awaitingReply.get(parts.receivingId()!);
-            watch?.window?.();
+            void (watch && elapsedMs(watch) >= DEFAULT_TIMEOUT_MS && watch.window?.());
             delete watch?.chat;
             this.#clearInboundSilenceProbe();
           } else if (frame !== undefined) {
@@ -841,10 +841,11 @@ export class GatewayBrowserClient {
       ) {
         void this.#replaceSilentSocket(probe);
       }
-      const start = epoch ?? (rpc?.window && !rpc.chat ? this.#lastInboundActivityAt : rpc);
+      const sent = this.#shownAt === now && rpc?.kind === "send" && rpc;
+      const start = sent || epoch || (rpc?.window && !rpc.chat ? this.#lastInboundActivityAt : rpc);
       if (start) {
         const used = Math.max(elapsedMs(start, now), rpc?.chat ? elapsedMs(rpc, now) - 1_000 : 0);
-        const rest = (this.#shownAt === now && rpc?.kind === "send" ? 34_000 : CHAT_WAIT_MS) - used;
+        const rest = (sent ? 34_000 : CHAT_WAIT_MS) - used;
         const warm = rpc && rpc === this.#lastInboundActivityAt.pipeline;
         const left = warm ? Math.max(rest, DEFAULT_TIMEOUT_MS - gapMs) : rest;
         const capMs = Math.min(probe.expiresAfterMs, CHAT_WAIT_MS - UNANSWERED_REQUEST_SILENCE_MS);
@@ -1180,12 +1181,11 @@ export class GatewayBrowserClient {
       },
     };
     if (this.#replyParts && mode === true && timeoutMs === DEFAULT_TIMEOUT_MS && isRecord(query)) {
-      const deadline = new AbortController();
-      Object.assign(requestOptions, { timeoutMs: FIRST_REPLY_TIMEOUT_MS, signal: deadline.signal });
-      const abort = () => deadline.abort();
-      const defer = () => (timer = setTimeout(abort, UNANSWERED_REQUEST_SILENCE_MS));
+      const stop = new AbortController();
+      Object.assign(requestOptions, { timeoutMs: FIRST_REPLY_TIMEOUT_MS, signal: stop.signal });
+      const defer = () => (timer = setTimeout(() => stop.abort(), UNANSWERED_REQUEST_SILENCE_MS));
       const expire = () =>
-        this.#inboundSilenceProbe || this.#lastInboundActivityAt.defer ? defer() : abort();
+        this.#inboundSilenceProbe || this.#lastInboundActivityAt.defer ? defer() : stop.abort();
       window = (arm) =>
         !arm || this.#lastProbeRoundTripMs >= SLOW_RTT_MS
           ? clearTimeout(timer)
