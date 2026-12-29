@@ -1166,7 +1166,9 @@ export class GatewayBrowserClient {
             const grant = this.#chatGrant(probe?.recovery ? "live" : undefined);
             const held = last.pipeline?.chat ?? (grant && (probe?.recovery ? grant.chat : last));
             const fresh = !held && !this.#silentSendAt.chatSent;
-            this.#checkSleepGap(now, fresh && (this.#slow || kind !== "read"));
+            if (this.#slow || kind !== "read") {
+              this.#checkSleepGap(now, fresh);
+            }
             if (fresh && probe && !probe.abort.signal.aborted) {
               const cap = elapsedMs(probe.started, granted || now) + CHAT_WAIT_MS;
               probe.expiresAfterMs = granted ? cap : Math.min(probe.expiresAfterMs, cap);
@@ -1189,6 +1191,7 @@ export class GatewayBrowserClient {
       const stop = new AbortController();
       Object.assign(requestOptions, { timeoutMs: 4 * FIRST_REPLY_TIMEOUT_MS, signal: stop.signal });
       let start: WatchTime | undefined, progress: WatchTime | undefined, slow: boolean | undefined;
+      const startedFast = this.#lastProbeRoundTripMs > 0 && !this.#slow;
       const fail = () => stop.abort(new RpcTimeout({ method, timeoutMs, requestSent: true }));
       const hold = () => this.#slow || this.#inboundSilenceProbe || this.#lastInboundActivityAt.lag;
       arm = (phase) => {
@@ -1196,14 +1199,19 @@ export class GatewayBrowserClient {
         stop.signal.throwIfAborted();
         if (phase && this.#connectionHello) {
           const left = DEFAULT_TIMEOUT_MS - elapsedMs((start ??= watchTime()));
-          const live = phase === "part" && elapsedMs((progress ??= this.#lastPart)) >= SLOW_RTT_MS;
           const waiting = phase === "start";
-          const measured = this.#lastProbeRoundTripMs >= SLOW_RTT_MS;
-          slow = measured || (slow && (!waiting || this.#lastInboundActivityAt.lag));
-          if (!(waiting ? slow : measured) && (left > 0 || !live)) {
-            const ms = Math.max(0, left, slow ? 5_000 - elapsedMs(this.#lastPart) : 0);
+          const keep = waiting
+            ? this.#lastInboundActivityAt.lag
+            : elapsedMs(this.#lastPart) < 5_000;
+          slow = this.#lastProbeRoundTripMs >= SLOW_RTT_MS || (slow && keep);
+          if (!slow) {
+            const live =
+              !startedFast &&
+              phase === "part" &&
+              elapsedMs((progress ??= this.#lastPart)) >= SLOW_RTT_MS;
             const ask = left > 0 && (waiting || this.#slow);
-            timer = setTimeout(() => (ask && hold() ? arm?.("start") : fail()), ms || left + 5_000);
+            const ms = left > 0 ? left : 5_000 + (live ? 0 : left);
+            timer = setTimeout(() => (ask && hold() ? arm?.("start") : fail()), ms);
           }
         }
       };
