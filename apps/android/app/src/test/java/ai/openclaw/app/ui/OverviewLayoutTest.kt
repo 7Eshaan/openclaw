@@ -25,6 +25,8 @@ import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasAnySibling
@@ -294,6 +296,10 @@ class OverviewLayoutTest {
     composeRule.onAllNodesWithText("Gateway")[0].assertIsDisplayed()
     composeRule.onNodeWithContentDescription("Back").performClick()
     composeRule.onNodeWithText("Reconnect gateway").assertIsDisplayed().assertHasClickAction()
+    composeRule.onNodeWithText("Chat").assertIsEnabled()
+    composeRule.onNodeWithText("New chat").assertIsNotEnabled()
+    composeRule.onNodeWithContentDescription("Show Sidebar").performClick()
+    composeRule.onNodeWithContentDescription("New session").assertIsNotEnabled()
     assertTrue("Overview status text must retain at least 4.5:1 rendered contrast: " + failures.joinToString(), failures.isEmpty())
   }
 

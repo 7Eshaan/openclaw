@@ -896,7 +896,7 @@ internal fun OpenClawSidebar(
       }
       IconButton(
         onClick = onNewSession,
-        enabled = !sessionCreating,
+        enabled = connection.isConnected && !sessionCreating,
         modifier =
           Modifier.size(48.dp).semantics {
             contentDescription = nativeString("New session")
@@ -909,7 +909,7 @@ internal fun OpenClawSidebar(
           Icon(
             imageVector = Icons.Default.Add,
             contentDescription = null,
-            tint = palette.text,
+            tint = if (connection.isConnected) palette.text else palette.muted,
             modifier = Modifier.size(22.dp),
           )
         }
