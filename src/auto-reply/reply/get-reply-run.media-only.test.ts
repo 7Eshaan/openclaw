@@ -16,7 +16,6 @@ vi.mock("./reply-tool-authority.js", async (importOriginal) => ({
 }));
 import { expectDefined } from "@openclaw/normalization-core";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { formatMediaUnderstandingBody } from "../../../packages/media-understanding-common/src/format.js";
 import * as runFixtures from "../../agents/admitted-run-context.test-support.js";
 import { splitExtraSystemPrompt } from "../../agents/internal-runtime-context.js";
 import { sessionManagerReleaseTranscript } from "../../agents/sessions/session-manager-core.js";
@@ -29,7 +28,6 @@ import * as gatewayModule from "../../agents/tools/gateway.js";
 import { clearRuntimeConfigSnapshot, setRuntimeConfigSnapshot } from "../../config/config.js";
 import type { SessionEntry } from "../../config/sessions.js";
 import { resolveSessionStorePathCore } from "../../config/sessions/paths.js";
-import { usePendingInputRedeliveryFixture } from "../../config/sessions/session-accessor.pending-input-redelivery.test-support.js";
 import { replaceSessionEntry } from "../../config/sessions/session-accessor.sqlite-entry.js";
 import type { AgentRuntimeIdentity } from "../../gateway/agent-runtime-identity-token.js";
 import {
@@ -823,558 +821,6 @@ describe("runPreparedReply media-only handling", () => {
     resetSystemEventsForTest();
   });
 
-  describe("prepared hidden media recovery", () => {
-    const replay = usePendingInputRedeliveryFixture();
-    it.each([
-      { name: "host image" },
-      { name: "workspace image", workspaceOnly: true },
-      {
-        name: "deleted workspace inputs",
-        workspaceOnly: true,
-        removeOriginalFiles: true,
-        repeatFailure: true,
-      },
-      {
-        name: "deleted described workspace inputs",
-        workspaceOnly: true,
-        removeOriginalFiles: true,
-        described: true,
-      },
-      {
-        name: "deleted workspace byte conflict",
-        workspaceOnly: true,
-        removeOriginalFiles: true,
-        changedBytes: true,
-        conflict: true,
-      },
-      {
-        name: "normal visible replay with deleted workspace inputs",
-        workspaceOnly: true,
-        removeOriginalFiles: true,
-        normalVisibleReplay: true,
-      },
-      { name: "workspace byte conflict", workspaceOnly: true, changedBytes: true, conflict: true },
-      { name: "described host image", described: true, repeatFailure: true },
-      { name: "described workspace image", described: true, workspaceOnly: true },
-      {
-        name: "multiline description without link",
-        described: true,
-        detail: "First paragraph\n\nSecond paragraph",
-      },
-      {
-        name: "prepared page omitted",
-        described: true,
-        page: "Original page",
-        currentPage: null,
-        conflict: true,
-      },
-      {
-        name: "described image with prepared page",
-        described: true,
-        page: "Prepared page excerpt.\nSecond line.",
-      },
-      {
-        name: "unchanged public paragraph fixture remains ambiguous",
-        described: true,
-        page: "First chunk\n\nSecond chunk",
-        conflict: true,
-      },
-      {
-        name: "changed prepared page",
-        described: true,
-        page: "Original page",
-        currentPage: "Changed page",
-        conflict: true,
-      },
-      {
-        name: "changed page shortened to suffix",
-        described: true,
-        page: "Prefix\n\nSuffix",
-        currentPage: "Suffix",
-        conflict: true,
-      },
-      {
-        name: "changed page consumes description paragraph",
-        described: true,
-        detail: "First paragraph\n\nSecond paragraph",
-        page: "Original page",
-        currentPage: "Second paragraph\n\nOriginal page",
-        conflict: true,
-      },
-      {
-        name: "page with authored description delimiter",
-        described: true,
-        page: "Original page",
-        raw: "Describe https://example.test/page\nDescription:\nAuthored detail",
-        conflict: true,
-      },
-      {
-        name: "authored inline lookalikes",
-        described: true,
-        raw: "Keep [Image] and Description: literal. Describe this photo.",
-      },
-      {
-        name: "changed caption",
-        described: true,
-        visible: "Describe a different photo",
-        conflict: true,
-      },
-      {
-        name: "authored description delimiter",
-        described: true,
-        raw: "Describe this photo\nDescription:\nAuthored suffix",
-        visible: "Describe this photo",
-        conflict: true,
-      },
-      {
-        name: "description delimiter consumed as caption",
-        described: true,
-        detail: "A cobalt grid\nDescription:\nAn amber stripe",
-        visible: "Describe this photo\nDescription:\nA cobalt grid",
-        conflict: true,
-      },
-      {
-        name: "authored full image lookalike",
-        described: true,
-        raw: "[Image]\nUser text:\nAuthored prose\nDescription:\nAlso authored",
-        conflict: true,
-      },
-      { name: "hook-modified description", described: true, hookChanged: true, conflict: true },
-      {
-        name: "explicit suppression with authored image section",
-        hydrationSuppressed: true,
-        raw: "[Image]\nUser text:\nDescribe this photo\nDescription:\nAuthored detail",
-        visible: "Describe this photo",
-        conflict: true,
-      },
-    ])(
-      "preserves hidden media recovery identity: $name",
-      async ({
-        workspaceOnly = false,
-        described = false,
-        repeatFailure = false,
-        page,
-        currentPage = page,
-        raw = page === undefined
-          ? "Describe this photo"
-          : "Describe this photo and https://example.test/page",
-        visible: visibleText = raw,
-        detail = "A cobalt checkerboard crosses one amber stripe.",
-        conflict = false,
-        hookChanged = false,
-        hydrationSuppressed = false,
-        changedBytes = false,
-        removeOriginalFiles = false,
-        normalVisibleReplay = false,
-      }) => {
-        const path = await import("node:path");
-        const fs = await import("node:fs/promises");
-        const { listDirectoryTreeStrict } = await import("../../infra/directory-walk.js");
-        const { saveMediaBuffer } = await import("../../media/store.js");
-        const staging = await import("./stage-reply-media.js");
-        const { applyMediaUnderstanding } = await import("../../media-understanding/apply.js");
-        const runner = await import("../../media-understanding/runner.js");
-        const { applyLinkUnderstanding } = await import("../../link-understanding/apply.js");
-        const fetchGuard = await import("../../infra/net/fetch-guard.js");
-        const harness = await import("../../agents/harness/hook-helpers.js");
-        const { settleUserTurnPendingInput } =
-          await import("../../sessions/user-turn-transcript-processing.js");
-        const { closeOpenClawAgentDatabasesAsync, closeOpenClawAgentDatabasesForTest } =
-          await import("../../state/openclaw-agent-db.js");
-        const { upsertSessionEntryCore } =
-          await import("../../config/sessions/session-accessor.entry.js");
-        replay.setProvider("whatsapp");
-        const scope = replay.scope();
-        vi.mocked(resolveSessionStorePathCore).mockReturnValue(scope.storePath);
-        const workspaceDir = path.resolve(replay.fixture.sessionsDir(), "../../../workspace");
-        const cfg = {
-          session: { store: scope.storePath },
-          tools: {
-            fs: { workspaceOnly },
-            links: { models: [{ command: "curl", args: ["{{LinkUrl}}"] }] },
-          },
-        };
-        await fs.mkdir(workspaceDir, { recursive: true });
-        const workspaceFiles = async () =>
-          Promise.all(
-            (await listDirectoryTreeStrict(workspaceDir)).map(async ({ relativePath, dirent }) => [
-              relativePath,
-              dirent.isFile()
-                ? (await fs.readFile(path.join(workspaceDir, relativePath))).toString("hex")
-                : "directory",
-            ]),
-          );
-        const preparedBody = (text: string) =>
-          currentPage == null ? text : `${text}\n\n${currentPage}`;
-        const entry = { sessionId: replay.sessionId, updatedAt: 1 };
-        loadSessionEntryMock.mockReturnValue(entry);
-        setRuntimeConfigSnapshot(cfg);
-        await upsertSessionEntryCore(scope, entry);
-        const bytes = Buffer.from(
-          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mP8/x8AAwMCAO+j5S8AAAAASUVORK5CYII=",
-          "base64",
-        );
-        const context = (
-          media: NonNullable<ReplyRunParams["ctx"]["media"]>,
-          id = "42",
-          caption = raw,
-        ): ReplyRunParams["ctx"] => ({
-          Body: caption,
-          agentText: caption,
-          BodyForAgent: caption,
-          RawBody: caption,
-          CommandBody: caption,
-          Provider: "whatsapp",
-          Surface: "whatsapp",
-          OriginatingChannel: "whatsapp",
-          OriginatingTo: "123@g.us",
-          From: "123@g.us",
-          ChatId: "123@g.us",
-          ChatType: "group",
-          SessionKey: scope.sessionKey,
-          MessageSid: id,
-          SenderId: "+222",
-          SenderName: "Bob",
-          Timestamp: 1700000000000,
-          WasMentioned: true,
-          InboundAccessAuthorized: true,
-          media,
-        });
-        const download = async (change = false) => {
-          const saved = await saveMediaBuffer(
-            change ? Buffer.concat([bytes, Buffer.from("changed")]) : bytes,
-            "image/png",
-            "inbound",
-            undefined,
-            "photo.png",
-          );
-          return {
-            path: saved.path,
-            url: saved.path,
-            contentType: "image/png",
-            kind: "image" as const,
-            ...(hydrationSuppressed ? { hydrationSuppressed: true } : {}),
-          };
-        };
-        const previousAttachments = vi.mocked(resolveAgentTurnAttachments).getMockImplementation();
-        const previousRun = vi.mocked(runReplyAgent).getMockImplementation();
-        const hook = vi.mocked(harness.runAgentHarnessBeforeMessageWriteHook);
-        const previousHook = hook.getMockImplementation();
-        if (hookChanged) {
-          hook.mockImplementationOnce(({ message }) =>
-            message.role === "user" ? { ...message, content: "HOOK_APPROVED_TEXT" } : message,
-          );
-        }
-        const understanding = vi
-          .spyOn(runner, "runCapability")
-          .mockImplementation(async ({ capability }) => ({
-            decision: { capability, outcome: "success", attachments: [] },
-            outputs:
-              capability === "image"
-                ? [
-                    {
-                      kind: "image.description",
-                      attachmentIndex: 0,
-                      provider: "fixture",
-                      text: detail,
-                    },
-                  ]
-                : [],
-          }));
-        let fetchedPage: string | null | undefined = page;
-        const fetch = vi
-          .spyOn(fetchGuard, "fetchWithSsrFGuard")
-          .mockImplementation(async ({ url }) => ({
-            response: new Response(fetchedPage),
-            finalUrl: url,
-            release: async () => {},
-          }));
-        vi.mocked(resolveAgentTurnAttachments).mockResolvedValue({
-          attachments: [{ data: bytes.toString("base64"), mediaType: "image/png" }],
-          attachmentIndexes: [0],
-          recentHistoryImages: [],
-        });
-        type Outcome = {
-          staged?: boolean;
-          saved?: PersistedUserTurnMessage;
-          failure?: unknown;
-          error?: unknown;
-          messageId?: string;
-          appended?: boolean;
-          prompt?: string;
-          images?: FollowupRun["images"];
-          media?: FollowupRun["media"];
-        };
-        const prepare = async (
-          ctx: ReplyRunParams["ctx"],
-          runId: string,
-          fail: boolean,
-          recoverWithheldMedia?: NonNullable<InternalGetReplyOptions["recoverWithheldMedia"]>,
-        ) => {
-          const outcome: Outcome = {};
-          if (currentPage !== undefined && !ctx.LinkUnderstanding?.length) {
-            fetchedPage = currentPage;
-            await applyLinkUnderstanding({ ctx, cfg });
-            expect(ctx.LinkUnderstanding).toEqual(currentPage === null ? undefined : [currentPage]);
-          }
-          vi.mocked(runReplyAgent).mockImplementationOnce(async ({ followupRun }) => {
-            const recorder = followupRun.userTurnTranscriptRecorder;
-            try {
-              if (!recorder) {
-                throw new Error("missing prepared recorder");
-              }
-              outcome.staged = await recorder.stageApproved?.({ runId, assertCurrent: () => {} });
-              outcome.saved = await recorder.resolveMessage();
-              if (fail) {
-                outcome.failure = await replay.failAppend(recorder);
-              } else {
-                await recorder.validateCommittedReplay?.();
-                const committed = await recorder.persistApproved();
-                outcome.saved = committed?.message;
-                outcome.messageId = committed?.messageId;
-                outcome.appended = committed?.appended;
-              }
-              outcome.images = followupRun.images;
-              outcome.media = followupRun.media;
-              outcome.prompt = followupRun.prompt;
-            } catch (error) {
-              outcome.error = error;
-            } finally {
-              if (recorder) {
-                try {
-                  await settleUserTurnPendingInput(
-                    recorder,
-                    undefined,
-                    outcome.failure ?? outcome.error,
-                  );
-                } catch (error) {
-                  outcome.error ??= error;
-                }
-              }
-            }
-            return undefined;
-          });
-          try {
-            await runPrepared({
-              ctx,
-              sessionCtx: { ...ctx, BodyStripped: ctx.agentText ?? ctx.Body },
-              cfg,
-              sessionKey: scope.sessionKey,
-              sessionId: replay.sessionId,
-              sessionEntry: entry,
-              sessionStore: { [scope.sessionKey]: entry },
-              storePath: scope.storePath,
-              agentId: "main",
-              workspaceDir,
-              opts: recoverWithheldMedia ? { recoverWithheldMedia } : undefined,
-            });
-          } catch (error) {
-            outcome.error ??= error;
-          }
-          return outcome;
-        };
-        const stage = vi.spyOn(staging, "stageReplyMedia");
-        try {
-          const originalDownload = await download();
-          const originalNativePath = originalDownload.path;
-          const original = context([originalDownload]);
-          if (described) {
-            await applyMediaUnderstanding({ ctx: original, cfg });
-          }
-          if (page !== undefined) {
-            await applyLinkUnderstanding({ ctx: original, cfg });
-            expect(original.LinkUnderstanding).toEqual([page]);
-          }
-          await staging.stageReplyMedia({
-            run: undefined,
-            ctx: original,
-            sessionCtx: original,
-            cfg,
-            agentId: "main",
-            sessionKey: scope.sessionKey,
-            workspaceDir,
-            sessionEntry: entry,
-          });
-          if (workspaceOnly) {
-            expect(original.media?.[0]?.workspaceDir).toBe(workspaceDir);
-          }
-          const first = await prepare(original, "workspace-original", true);
-          expect(first.error).toBeUndefined();
-          expect(first.staged).toBe(true);
-          expect(String(first.failure)).toContain("UNIQUE constraint failed");
-          const accepted = replay.storedRow();
-          expect(accepted).toMatchObject({ state: "cancelled", consumed_event_id: null });
-          if (described) {
-            expect(first.saved?.content).toBe(
-              hookChanged
-                ? "HOOK_APPROVED_TEXT"
-                : `[Image]\nUser text:\n${raw}\nDescription:\n${detail}${page === undefined ? "" : `\n\n${page}`}`,
-            );
-            expect(first.saved?.["__openclaw"]?.mediaImageLayout).toEqual({
-              slots: [],
-              suppressedFactIndexes: [0],
-            });
-          }
-          const understandingCalls = understanding.mock.calls.length;
-          const hookCalls = hook.mock.calls.length;
-          const attachmentCalls = vi.mocked(resolveAgentTurnAttachments).mock.calls.length;
-          let originalFiles = await workspaceFiles();
-          await closeOpenClawAgentDatabasesAsync();
-          closeOpenClawAgentDatabasesForTest();
-          expect(replay.storedRow()).toEqual(accepted);
-          const originalStagedPath = path.resolve(
-            workspaceDir,
-            expectDefined(original.media?.[0]?.path, "expected original staged media path"),
-          );
-          if (removeOriginalFiles) {
-            expect(path.dirname(path.dirname(originalStagedPath))).toBe(
-              path.join(workspaceDir, "media", "inbound"),
-            );
-            expect(await fs.readFile(originalStagedPath)).toEqual(bytes);
-            expect(await fs.readFile(originalNativePath)).toEqual(bytes);
-            await fs.rm(path.dirname(originalStagedPath), { recursive: true });
-            await fs.unlink(originalNativePath);
-            await expect(fs.stat(originalStagedPath)).rejects.toMatchObject({ code: "ENOENT" });
-            await expect(fs.stat(originalNativePath)).rejects.toMatchObject({ code: "ENOENT" });
-            expect(replay.storedRow()).toEqual(accepted);
-            originalFiles = await workspaceFiles();
-          }
-          const fresh = await download(changedBytes);
-          expect(fresh.path).not.toBe(originalNativePath);
-          if (normalVisibleReplay) {
-            const control = context([fresh]);
-            await staging.stageReplyMedia({
-              run: undefined,
-              ctx: control,
-              sessionCtx: control,
-              cfg,
-              agentId: "main",
-              sessionKey: scope.sessionKey,
-              workspaceDir,
-              sessionEntry: entry,
-            });
-            const restored = await prepare(control, "normal-visible-retry", false);
-            expect(restored.error).toBeUndefined();
-            expect(restored.staged).toBe(true);
-            expect(restored.appended).toBe(true);
-            expect(restored.saved?.content).toBe(raw);
-            expect(restored.saved).toHaveProperty("__openclaw.media");
-            const currentPath = path.resolve(
-              workspaceDir,
-              expectDefined(control.media?.[0]?.path, "expected visible replay media path"),
-            );
-            expect(currentPath).not.toBe(originalStagedPath);
-            expect(await fs.readFile(currentPath)).toEqual(bytes);
-            await expect(fs.stat(originalStagedPath)).rejects.toMatchObject({ code: "ENOENT" });
-            await expect(fs.stat(originalNativePath)).rejects.toMatchObject({ code: "ENOENT" });
-            expect(stage).toHaveBeenCalledTimes(2);
-            return;
-          }
-          const recover = vi.fn(() => [fresh]);
-          const visible = context([], "42", visibleText);
-          if (repeatFailure) {
-            const failed = await prepare(visible, "failed-retry", true, recover);
-            expect(failed.error).toBeUndefined();
-            expect(String(failed.failure)).toContain("UNIQUE constraint failed");
-            expect(failed.saved?.content).toBe(preparedBody(raw));
-            expect(await workspaceFiles()).toEqual(originalFiles);
-            expect(stage).toHaveBeenCalledOnce();
-            expect(failed.saved).not.toHaveProperty("__openclaw.media");
-            expect(replay.storedRow()).toMatchObject({
-              request_hash: accepted?.request_hash,
-              message_json: accepted?.message_json,
-              state: "cancelled",
-              consumed_event_id: null,
-            });
-            await closeOpenClawAgentDatabasesAsync();
-            closeOpenClawAgentDatabasesForTest();
-            recover.mockReturnValue([await download()]);
-          }
-          const restored = await prepare(visible, "workspace-retry", false, recover);
-          expect(understanding).toHaveBeenCalledTimes(understandingCalls);
-          expect(hook).toHaveBeenCalledTimes(hookCalls);
-          if (conflict) {
-            expect(String(restored.error)).toContain("Pending input idempotency key conflicts");
-            expect(replay.storedRow()).toEqual(accepted);
-            expect(await workspaceFiles()).toEqual(originalFiles);
-            expect(stage).toHaveBeenCalledOnce();
-            expect(resolveAgentTurnAttachments).toHaveBeenCalledTimes(attachmentCalls);
-            const freshHidden = await prepare(
-              context([], "new-question"),
-              "fresh-hidden",
-              false,
-              recover,
-            );
-            expect(freshHidden.error).toBeUndefined();
-            expect(freshHidden.saved?.content).toBe(preparedBody(raw));
-            expect(freshHidden.saved).not.toHaveProperty("__openclaw.media");
-            expect(recover).toHaveBeenCalledTimes(repeatFailure ? 2 : 1);
-            expect(await workspaceFiles()).toEqual(originalFiles);
-            expect(stage).toHaveBeenCalledOnce();
-            return;
-          }
-          expect(restored.error).toBeUndefined();
-          expect(restored.staged).toBe(true);
-          expect(restored.appended).toBe(true);
-          expect(restored.saved?.content).toBe(preparedBody(raw));
-          expect(await workspaceFiles()).toEqual(originalFiles);
-          expect(stage).toHaveBeenCalledOnce();
-          expect(resolveAgentTurnAttachments).toHaveBeenCalledTimes(attachmentCalls);
-          expect(restored.saved).not.toHaveProperty("__openclaw.media");
-          expect(restored.saved).not.toHaveProperty("__openclaw.mediaImageLayout");
-          expect(restored.images ?? []).toEqual([]);
-          expect(restored.media ?? []).toEqual([]);
-          expect(restored.prompt).not.toContain("[media attached:");
-          if (described) {
-            expect(restored.prompt).not.toContain(detail);
-          }
-          expect(restored.prompt).toContain(raw);
-          expect(visible.media).toEqual([]);
-          expect(recover).toHaveBeenCalledTimes(repeatFailure ? 2 : 1);
-          const stagedCalls = stage.mock.calls.length;
-          await closeOpenClawAgentDatabasesAsync();
-          closeOpenClawAgentDatabasesForTest();
-          const duplicate = await prepare(context([]), "workspace-duplicate", false, recover);
-          expect(duplicate.error).toBeUndefined();
-          expect(duplicate.appended).toBe(false);
-          expect(duplicate.messageId).toBe(restored.messageId);
-          expect(hook).toHaveBeenCalledTimes(hookCalls + 1);
-          const freshHidden = await prepare(
-            context([], "new-question"),
-            "fresh-hidden",
-            false,
-            recover,
-          );
-          expect(freshHidden.error).toBeUndefined();
-          expect(freshHidden.appended).toBe(true);
-          expect(freshHidden.saved).not.toHaveProperty("__openclaw.media");
-          expect(freshHidden.saved?.content).toBe(preparedBody(raw));
-          expect(understanding).toHaveBeenCalledTimes(understandingCalls);
-          expect(hook).toHaveBeenCalledTimes(hookCalls + 2);
-          expect(stage).toHaveBeenCalledTimes(stagedCalls);
-          expect(await workspaceFiles()).toEqual(originalFiles);
-          expect(recover).toHaveBeenCalledTimes(repeatFailure ? 2 : 1);
-        } finally {
-          understanding.mockRestore();
-          fetch.mockRestore();
-          hook.mockReset();
-          if (previousHook) {
-            hook.mockImplementation(previousHook);
-          }
-          stage.mockRestore();
-          vi.mocked(resolveAgentTurnAttachments).mockReset();
-          if (previousAttachments) {
-            vi.mocked(resolveAgentTurnAttachments).mockImplementation(previousAttachments);
-          }
-          vi.mocked(runReplyAgent).mockReset();
-          if (previousRun) {
-            vi.mocked(runReplyAgent).mockImplementation(previousRun);
-          }
-        }
-      },
-    );
-  });
-
   it("passes approved elevated defaults to the runner", async () => {
     await runPrepared({
       resolvedElevatedLevel: "on",
@@ -2095,372 +1541,88 @@ describe("runPreparedReply media-only handling", () => {
     });
   });
 
-  const quotedMediaCases = [
-    "steer",
-    "followup",
-    "collect",
-    "restored",
-    "captionless",
-    "direct",
-    "described",
-    "described-mixed",
-    "described-edited",
-    "notice",
-    "notice-mixed",
-    "notice-valid",
-    "retry-described",
-    "retry-notice",
-    "notice-directive",
-    "notice-directive-valid",
-  ] as const;
-  it.each(quotedMediaCases)("projects quoted attachments before %s persistence", async (mode) => {
-    const key = `withdrawn-media-${mode}`;
-    let withdrawn = mode === "restored";
-    const entry = {
-      messageId: "alice-photo",
-      sender: "Alice",
-      body: mode === "captionless" ? "" : "Caption",
-    };
-    const pending: QueuedGroupHistory = {
-      owner: Symbol("quoted-media"),
-      key,
-      includesSender: () => true,
-      own: [],
-      carried: [],
-      spare: 0,
-      retainQueuedRows: () => (row) => row.body,
-      replyTarget: {
-        entry,
-        original: "Quoted caption",
-        snapshot: () =>
-          withdrawn ? { messageId: "alice-photo", senderIds: ["alice"], body: null } : undefined,
-        renderEdit: () => (withdrawn ? { quote: "Withdrawn quote" } : undefined),
-      },
-    };
-    vi.mocked(buildInboundUserContext).mockReturnValue({
-      text: "Quoted caption",
-      hasHistory: false,
-      pendingGroupHistory: pending,
-    });
-    const quoted = {
-      path: "/tmp/alice-photo.png",
-      contentType: "image/png",
-      ...(mode === "direct" ? {} : { source: "quote" as const }),
-      ...(mode === "notice-directive" || mode === "notice-directive-valid"
-        ? { messageId: "alice-photo" }
-        : {}),
-    };
-    const retry = mode === "retry-described" || mode === "retry-notice";
-    const directive = mode === "notice-directive" || mode === "notice-directive-valid";
-    const described =
-      mode === "described" ||
-      mode === "described-mixed" ||
-      mode === "described-edited" ||
-      mode === "retry-described";
-    const notice =
-      mode === "notice" ||
-      mode === "notice-mixed" ||
-      mode === "notice-valid" ||
-      mode === "retry-notice" ||
-      directive;
-    const mixed = mode === "described-mixed" || mode === "notice-mixed";
-    const marker = "[Image attachment could not be analyzed]";
-    const userWords = "Describe this. Keep [Image] in my text." + (notice ? `\n\n${marker}` : "");
-    const raw = (directive ? "/think high " : "") + userWords;
-    let editedCaption =
-      "Updated question. Keep [Image] in my text." + (notice ? `\n\n${marker}` : "");
-    const media = [
-      quoted,
-      ...(mixed
-        ? [
-            {
-              path: "/tmp/retained-photo.png",
-              contentType: "image/png",
-              source: "quote" as const,
-              messageId: "other-photo",
-            },
-          ]
-        : []),
-    ];
-    const outputs = described
-      ? [
-          {
-            kind: "image.description" as const,
-            attachmentIndex: 0,
-            provider: "fixture",
-            text: "WITHDRAWN_DETAIL",
-          },
-          ...(mixed
-            ? [
-                {
-                  kind: "image.description" as const,
-                  attachmentIndex: 1,
-                  provider: "fixture",
-                  text: "Retained description",
-                },
-              ]
-            : []),
-        ]
-      : [];
-    const body = formatMediaUnderstandingBody({ body: raw, outputs });
-    const image = { type: "image" as const, data: "cXVvdGVk", mimeType: "image/png" };
-    if (!described) {
-      vi.mocked(resolveAgentTurnAttachments).mockResolvedValueOnce({
-        attachments: [{ data: image.data, mediaType: image.mimeType }],
-        attachmentIndexes: [0],
-        recentHistoryImages: [],
-      });
-    }
-    const input = turn(
+  const quotePhoto = {
+    path: "/tmp/quoted.png",
+    contentType: "image/png",
+    source: "quote" as const,
+  };
+  const quoteImage = { type: "image" as const, data: "cXVvdGVk", mimeType: "image/png" };
+  const failedImageNote = "[Image attachment could not be analyzed]";
+  const authoredPhotoText = `Describe this. Keep [Image] and this literal:\n${failedImageNote}`;
+  const photoInput = (
+    body: string,
+    media: NonNullable<ReplyRunParams["ctx"]["media"]> = [quotePhoto],
+  ) =>
+    turn(
       body,
       {
         OriginatingChannel: "whatsapp",
         OriginatingTo: "group@g.us",
         ChatType: "group",
-        RawBody: raw,
-        CommandBody: raw,
+        RawBody: body,
+        CommandBody: body,
       },
-      { Provider: "whatsapp", media, MediaUnderstanding: outputs },
-      { media, MediaUnderstanding: outputs },
+      { Provider: "whatsapp", media },
+      { media },
     );
-    if (notice) {
-      const { applyMediaUnderstanding } = await import("../../media-understanding/apply.js");
-      const runner = await import("../../media-understanding/runner.js");
-      const runCapability = vi
-        .spyOn(runner, "runCapability")
-        .mockImplementation(async ({ capability }) => ({
-          decision: {
-            capability,
-            outcome: "failed",
-            attachments: [],
-            attachmentDispositions:
-              capability === "image"
-                ? {
-                    0: { kind: "failed" },
-                    ...(mixed ? { 1: { kind: "failed" as const, status: 503 } } : {}),
-                  }
-                : {},
-          },
-          outputs: [],
-        }));
-      try {
-        await applyMediaUnderstanding({ ctx: input.ctx, cfg: {} });
-      } finally {
-        runCapability.mockRestore();
-      }
-      expect(input.ctx.agentText?.split(marker)).toHaveLength(3);
-      expect(input.ctx.MediaUnderstanding).toEqual([]);
-      Object.assign(input.sessionCtx, input.ctx, { BodyStripped: input.ctx.agentText });
-    }
-    let directiveParams: Partial<ReplyRunParams> = {};
-    if (directive) {
-      const { routeReplyDirectivesForTest } =
-        await import("./get-reply-directives-routing.test-support.js");
-      const { buildTestCtx } = await import("./test-ctx.js");
-      const ctx = buildTestCtx({
-        ...input.ctx,
-        CommandAuthorized: true,
-        Provider: "whatsapp",
-        Surface: "whatsapp",
-      });
-      const sessionCtx = { ...ctx };
-      const routed = await routeReplyDirectivesForTest(ctx, { sessionCtx });
-      const levels = await routed.resolveModelLevels();
-      expect(routed.directives).toMatchObject({ hasThinkDirective: true, thinkLevel: "high" });
-      expect(sessionCtx.agentText).not.toContain("/think high");
-      Object.assign(input.sessionCtx, sessionCtx);
-      directiveParams = {
-        directives: routed.directives,
-        resolvedThinkLevel: levels.resolvedThinkLevel,
-      };
-    }
-    await runPrepared({
-      ...input,
-      ...directiveParams,
-      sessionKey: key,
-      abortedLastRun: mode === "described-edited" || retry || mode === "notice-directive",
-      opts:
-        mode === "described-edited" || retry
-          ? {
-              turnAdoptionLifecycle: {
-                admission: "exclusive",
-                onAdopted: () => {},
-                readQueuedEdit: async () => editedCaption,
-              },
-            }
-          : undefined,
+  function quoteProjection(key: string, messageId = "alice-photo") {
+    let withdrawn = false;
+    const pending: QueuedGroupHistory = {
+      owner: Symbol("quoted-photo"),
+      key,
+      own: [],
+      carried: [],
+      spare: 0,
+      includesSender: () => true,
+      retainQueuedRows: () => (row) => row.body,
+      replyTarget: {
+        entry: { messageId, sender: "Alice", body: "" },
+        original: "Quoted photo",
+        snapshot: () => (withdrawn ? { messageId, senderIds: ["alice"], body: null } : undefined),
+        renderEdit: () => (withdrawn ? { quote: "Withdrawn quote" } : undefined),
+      },
+    };
+    return {
+      pending,
+      withdraw: () => {
+        withdrawn = true;
+      },
+    };
+  }
+  const resolvePhoto = (data = quoteImage.data) =>
+    vi.mocked(resolveAgentTurnAttachments).mockResolvedValueOnce({
+      attachments: [{ data, mediaType: "image/png" }],
+      attachmentIndexes: [0],
+      recentHistoryImages: [],
     });
-    const source: InternalFollowupRun = requireRunReplyAgentCall().followupRun;
-    const recorder = expectDefined(source.userTurnTranscriptRecorder, "quoted input recorder");
-    await recorder.resolveMessage();
-    expect(source.images ?? []).toEqual(described ? [] : [image]);
-    if (retry) {
-      const { createSteeredCliMessageInjection } =
-        await import("../../agents/cli-runner/execute-plugin.steered-transcript.js");
-      const cliHelpers = await import("../../agents/cli-runner/helpers.js");
-      const loadImages = vi.spyOn(cliHelpers, "loadCliPromptImages").mockResolvedValue([]);
-      const { MessageInjectionTargetUnavailableError } =
-        await import("./message-injection-authority.js");
-      const nativeQueue = vi.fn(async () => {
-        throw new MessageInjectionTargetUnavailableError(
-          "native turn closed before submission",
-          "session_ended",
-        );
-      });
-      const injection = createSteeredCliMessageInjection({
-        getInjection: () => ({ isAvailable: () => true, queueMessage: nativeQueue }),
-        signal: new AbortController().signal,
-        context: {
-          params: { runId: key, workspaceDir: source.run.workspaceDir },
-          backendResolved: { id: "claude-cli" },
-        },
-      });
-      const currentInboundContext: QueuedSteeringContext = {
-        ...source.currentInboundContext,
-        text: source.currentInboundContext?.text ?? "",
-        refreshQueuedMessage: source.refreshQueuedMessage,
-      };
-      try {
-        await expect(
-          injection.queueMessage(
-            requireRunReplyAgentCall().commandBody,
-            {
-              images: source.images,
-              media: source.media,
-              imageOrder: source.imageOrder,
-              userTurnTranscriptRecorder: recorder,
-              currentInboundContext,
-            },
-            () => {},
-            "source-bound",
-          ),
-        ).rejects.toThrow("native turn closed before submission");
-      } finally {
-        loadImages.mockRestore();
-      }
-      expect(nativeQueue).toHaveBeenCalledOnce();
-      expect(source.prompt).toContain(editedCaption);
-      expect(source.prompt).toContain("previous agent run was interrupted");
-      expect(recorder.hasPersisted()).toBe(false);
-      editedCaption = "Final question. Keep [Image] in my text." + (notice ? `\n\n${marker}` : "");
-    }
-    const quoteRemains = mode === "notice-valid" || mode === "notice-directive-valid";
-    withdrawn = mode !== "captionless" && !quoteRemains;
-    if (notice && !retry) {
-      const refreshed = await source.refreshQueuedMessage?.(
-        mode === "notice-directive" ? requireRunReplyAgentCall().commandBody : source.prompt,
-      );
-      const recorded = await recorder.resolveMessage();
-      expect(refreshed?.prompt?.split(marker)).toHaveLength(quoteRemains ? 3 : 2);
-      expect(refreshed?.prompt).toContain(userWords);
-      if (directive) {
-        expect(refreshed?.prompt).not.toContain("/think high");
-        if (withdrawn) {
-          expect(refreshed?.prompt).toContain("previous agent run was interrupted");
-        }
-        expect(source.run.thinkLevel).toBe("high");
-      }
-      expect(recorded?.content).toBe(raw);
-      if (mixed) {
-        expect(refreshed?.prompt).toContain("[Image attachment could not be analyzed (HTTP 503)]");
-        expect(JSON.stringify(recorded)).toContain("retained-photo.png");
-      }
-      if (withdrawn) {
-        expect(refreshed?.attachments?.images).toEqual([]);
-        expect(refreshed?.prompt).not.toContain("alice-photo.png");
-        expect(JSON.stringify(recorded)).not.toContain("alice-photo.png");
-      } else {
-        expect(source.images).toEqual([image]);
-        expect(refreshed?.prompt).toContain("alice-photo.png");
-      }
-      return;
-    }
-    if (mode === "captionless" || mode === "direct") {
-      await source.refreshQueuedMessage?.(source.prompt);
-      expect(source.images).toEqual([image]);
-      expect(source.prompt).toContain("alice-photo.png");
-      expect(await recorder.resolveMessage()).toHaveProperty("__openclaw.media", [
-        expect.objectContaining({ path: "/tmp/alice-photo.png" }),
-      ]);
-      return;
-    }
-    if (mode === "described" || mode === "described-mixed" || mode === "described-edited") {
-      const refreshed = await source.refreshQueuedMessage?.(
-        mode === "described-edited" ? requireRunReplyAgentCall().commandBody : source.prompt,
-      );
-      if (mode === "described-edited") {
-        expect(refreshed?.prompt).toContain("previous agent run was interrupted");
-      }
-      const recorded = await recorder.resolveMessage();
-      for (const text of [refreshed?.prompt, refreshed?.transcriptPrompt, recorded?.content]) {
-        expect(text).not.toContain("WITHDRAWN_DETAIL");
-        expect(text).toContain(
-          mode === "described-edited" ? "Updated question. Keep [Image] in my text." : raw,
-        );
-        if (mixed) {
-          expect(text).toContain("Retained description");
-        }
-      }
-      expect(JSON.stringify(recorded)).not.toContain("alice-photo.png");
-      expect(refreshed?.prompt).not.toContain("alice-photo.png");
-      return;
-    }
-    if (mode === "steer" || mode === "restored") {
-      const refreshed = await source.refreshQueuedMessage?.(source.prompt);
-      expect(refreshed?.attachments?.images).toEqual([]);
-      expect(refreshed?.prompt).not.toContain("alice-photo.png");
-      expect(await recorder.resolveMessage()).not.toHaveProperty("__openclaw.media");
-      return;
-    }
+  async function preparePhoto(
+    key: string,
+    pending: QueuedGroupHistory | undefined,
+    input: Partial<ReplyRunParams>,
+    overrides: Partial<ReplyRunParams> = {},
+  ) {
+    vi.mocked(buildInboundUserContext).mockReturnValue({
+      text: pending ? "Quoted photo" : "",
+      hasHistory: false,
+      pendingGroupHistory: pending,
+    });
+    await runPrepared({ ...input, ...overrides, sessionKey: key });
+    const source: InternalFollowupRun = requireRunReplyAgentCall(-1).followupRun;
+    await source.userTurnTranscriptRecorder?.resolveMessage();
+    return source;
+  }
+  async function submitPhotos(
+    key: string,
+    sources: InternalFollowupRun[],
+    mode: "collect" | "followup" = "followup",
+  ) {
+    const first = expectDefined(sources[0], "queued photo source");
     await replaceSessionEntry(
       { agentId: "default", sessionKey: key, storePath: resolveSessionStorePathCore() },
-      { sessionId: source.run.sessionId, updatedAt: 1 },
+      { sessionId: first.run.sessionId, updatedAt: 1 },
     );
-    const queueMode = mode === "collect" ? "collect" : "followup";
-    expect(enqueueFollowupRun(key, source, { mode: queueMode, debounceMs: 0 })).toBe(true);
-    const others: FollowupRun[] = [];
-    if (mode === "collect") {
-      for (const validQuote of [false, true]) {
-        vi.mocked(buildInboundUserContext).mockReturnValue({
-          text: validQuote ? "Valid quote" : "",
-          hasHistory: false,
-          pendingGroupHistory: validQuote
-            ? {
-                ...pending,
-                active: undefined,
-                replyTarget: {
-                  entry: { messageId: "other-photo", sender: "Carol", body: "" },
-                  original: "Valid quote",
-                  snapshot: () => undefined,
-                  renderEdit: () => undefined,
-                },
-              }
-            : undefined,
-        });
-        const retainedMedia = {
-          path: validQuote ? "/tmp/valid-quote.png" : "/tmp/direct.png",
-          contentType: "image/png",
-          ...(validQuote ? { source: "quote" as const, messageId: "other-photo" } : {}),
-        };
-        vi.mocked(resolveAgentTurnAttachments).mockResolvedValueOnce({
-          attachments: [{ data: validQuote ? "dmFsaWQ=" : "ZGlyZWN0", mediaType: "image/png" }],
-          attachmentIndexes: [0],
-          recentHistoryImages: [],
-        });
-        await runPrepared({
-          ...turn(
-            "Keep this photo",
-            { OriginatingChannel: "whatsapp", OriginatingTo: "group@g.us", ChatType: "group" },
-            { Provider: "whatsapp", media: [retainedMedia] },
-            { media: [retainedMedia] },
-          ),
-          sessionKey: key,
-          sessionId: source.run.sessionId,
-        });
-        const other = requireRunReplyAgentCall(-1).followupRun;
-        expect(enqueueFollowupRun(key, other, { mode, debounceMs: 0 })).toBe(true);
-        others.push(other);
-      }
+    for (const source of sources) {
+      expect(enqueueFollowupRun(key, source, { mode, debounceMs: 0 })).toBe(true);
     }
     let submitted: InternalFollowupRun | undefined;
     let recorded: PersistedUserTurnMessage | undefined;
@@ -2480,47 +1642,261 @@ describe("runPreparedReply media-only handling", () => {
       }
     });
     await Promise.all(
-      [source, ...others].map(
-        (item) => expectDefined(item.controllerInput, "queued input").settlement.promise,
+      sources.map(
+        (source) => expectDefined(source.controllerInput, "queued input").settlement.promise,
       ),
     );
     expect(failure).toBeUndefined();
     expect(getFollowupTurnTestState().execute).toHaveBeenCalledOnce();
-    const followupRun = expectDefined(submitted, "submitted queued media");
-    expect(followupRun.images).toEqual(
-      mode === "collect"
-        ? [
-            { type: "image", data: "ZGlyZWN0", mimeType: "image/png" },
-            { type: "image", data: "dmFsaWQ=", mimeType: "image/png" },
-          ]
-        : [],
-    );
-    expect(JSON.stringify({ prompt: followupRun.prompt, media: followupRun.media })).not.toContain(
-      "alice-photo.png",
-    );
-    expect(JSON.stringify(recorded)).not.toContain("alice-photo.png");
-    if (retry) {
-      expect(followupRun.prompt).toContain("previous agent run was interrupted");
-      for (const text of [followupRun.prompt, followupRun.transcriptPrompt, recorded?.content]) {
-        expect(text).toContain(editedCaption);
-        expect(text).not.toContain("WITHDRAWN_DETAIL");
-        if (notice) {
-          expect(typeof text === "string" ? text.split(marker) : []).toHaveLength(2);
+    return { submitted: expectDefined(submitted, "submitted photo"), recorded };
+  }
+  async function derivedPhoto(kind: "description" | "notice", raw: string) {
+    const input = photoInput(raw);
+    const { applyMediaUnderstanding } = await import("../../media-understanding/apply.js");
+    const runner = await import("../../media-understanding/runner.js");
+    const understanding = vi
+      .spyOn(runner, "runCapability")
+      .mockImplementation(async ({ capability }) => ({
+        decision: {
+          capability,
+          outcome: kind === "description" ? "success" : "failed",
+          attachments: [],
+          attachmentDispositions:
+            capability === "image" && kind === "notice" ? { 0: { kind: "failed" } } : undefined,
+        },
+        outputs:
+          capability === "image" && kind === "description"
+            ? [
+                {
+                  kind: "image.description" as const,
+                  attachmentIndex: 0,
+                  provider: "fixture",
+                  text: "WITHDRAWN_DETAIL",
+                },
+              ]
+            : [],
+      }));
+    try {
+      await applyMediaUnderstanding({ ctx: input.ctx, cfg: {} });
+    } finally {
+      understanding.mockRestore();
+    }
+    Object.assign(input.sessionCtx, input.ctx, { BodyStripped: input.ctx.agentText });
+    if (kind === "notice") {
+      expect(input.ctx.agentText?.split(failedImageNote)).toHaveLength(3);
+      expect(input.ctx.MediaUnderstanding ?? []).toEqual([]);
+      resolvePhoto();
+    }
+    return input;
+  }
+
+  it.each(["followup", "collect", "direct", "valid"] as const)(
+    "submits only eligible queued photo bytes: %s",
+    async (kind) => {
+      const key = `photo-${kind}`;
+      const quote = quoteProjection(key);
+      const media =
+        kind === "direct" ? [{ path: "/tmp/direct.png", contentType: "image/png" }] : [quotePhoto];
+      resolvePhoto();
+      const source = await preparePhoto(key, quote.pending, photoInput("Describe this", media));
+      expect(source.images).toEqual([quoteImage]);
+      if (kind !== "valid") {
+        quote.withdraw();
+      }
+      const sources = [source];
+      if (kind === "collect") {
+        for (const quoted of [false, true]) {
+          resolvePhoto(quoted ? "dmFsaWQ=" : "ZGlyZWN0");
+          sources.push(
+            await preparePhoto(
+              key,
+              quoted ? quoteProjection(key, "other-photo").pending : undefined,
+              photoInput("Keep this photo", [
+                {
+                  path: quoted ? "/tmp/valid.png" : "/tmp/direct.png",
+                  contentType: "image/png",
+                  ...(quoted ? { source: "quote" as const } : {}),
+                },
+              ]),
+              { sessionId: source.run.sessionId },
+            ),
+          );
         }
       }
+      const { submitted, recorded } = await submitPhotos(
+        key,
+        sources,
+        kind === "collect" ? "collect" : "followup",
+      );
+      expect(submitted.images).toEqual(
+        kind === "collect"
+          ? [
+              { type: "image", data: "ZGlyZWN0", mimeType: "image/png" },
+              { type: "image", data: "dmFsaWQ=", mimeType: "image/png" },
+            ]
+          : kind === "valid" || kind === "direct"
+            ? [quoteImage]
+            : [],
+      );
+      if (kind !== "valid") {
+        expect(
+          JSON.stringify({ prompt: submitted.prompt, media: submitted.media, recorded }),
+        ).not.toContain("quoted.png");
+      }
+      if (kind === "collect") {
+        expect(recorded).toHaveProperty("__openclaw.media", [
+          expect.objectContaining({ path: "/tmp/direct.png" }),
+          expect.objectContaining({ path: "/tmp/valid.png" }),
+        ]);
+        expect(submitted.mediaImageLayout?.slots).toEqual([
+          { kind: "inline", factIndex: 0 },
+          { kind: "inline", factIndex: 1 },
+        ]);
+      } else if (kind === "followup") {
+        expect(recorded).not.toHaveProperty("__openclaw.media");
+      } else {
+        expect(recorded).toHaveProperty("__openclaw.media", [
+          expect.objectContaining({
+            path: kind === "direct" ? "/tmp/direct.png" : "/tmp/quoted.png",
+          }),
+        ]);
+      }
+      expect(submitted.currentInboundContext?.text).toContain(
+        kind === "valid" ? "Quoted photo" : "Withdrawn quote",
+      );
+    },
+  );
+
+  it.each(["description", "notice", "valid-notice"] as const)(
+    "refreshes quote-owned generated context, not authored text: %s",
+    async (kind) => {
+      const key = `generated-${kind}`;
+      const quote = quoteProjection(key);
+      const raw = kind === "description" ? authoredPhotoText : `/think high ${authoredPhotoText}`;
+      const input = await derivedPhoto(kind === "description" ? "description" : "notice", raw);
+      let overrides: Partial<ReplyRunParams> = {};
+      if (kind !== "description") {
+        const { routeReplyDirectivesForTest } =
+          await import("./get-reply-directives-routing.test-support.js");
+        const { buildTestCtx } = await import("./test-ctx.js");
+        const ctx = buildTestCtx({
+          ...input.ctx,
+          CommandAuthorized: true,
+          Provider: "whatsapp",
+          Surface: "whatsapp",
+        });
+        const sessionCtx = { ...ctx };
+        const routed = await routeReplyDirectivesForTest(ctx, { sessionCtx });
+        const levels = await routed.resolveModelLevels();
+        expect(routed.directives).toMatchObject({ hasThinkDirective: true, thinkLevel: "high" });
+        Object.assign(input.sessionCtx, sessionCtx);
+        overrides = {
+          directives: routed.directives,
+          resolvedThinkLevel: levels.resolvedThinkLevel,
+        };
+      }
+      const source = await preparePhoto(key, quote.pending, input, overrides);
+      if (kind !== "valid-notice") {
+        quote.withdraw();
+      }
+      const { submitted, recorded } = await submitPhotos(key, [source]);
+      expect(submitted.prompt).toContain(authoredPhotoText);
+      expect(submitted.prompt).not.toContain("WITHDRAWN_DETAIL");
+      expect(submitted.prompt.split(failedImageNote)).toHaveLength(kind === "valid-notice" ? 3 : 2);
+      expect(recorded?.content).toBe(raw);
+      if (kind !== "description") {
+        expect(submitted.prompt).not.toContain("/think high");
+        expect(submitted.run.thinkLevel).toBe("high");
+      }
+      if (kind !== "valid-notice") {
+        expect(
+          JSON.stringify({ submitted: submitted.media, prompt: submitted.prompt, recorded }),
+        ).not.toContain("quoted.png");
+        expect(submitted.images ?? []).toEqual([]);
+      } else {
+        expect(submitted.images).toEqual([quoteImage]);
+      }
+    },
+  );
+
+  it("keeps the latest caption when steering declines before quote withdrawal", async () => {
+    const key = "edited-photo-fallback";
+    const quote = quoteProjection(key);
+    let latest = `Edited question. ${failedImageNote}`;
+    const source = await preparePhoto(
+      key,
+      quote.pending,
+      await derivedPhoto("notice", authoredPhotoText),
+      {
+        abortedLastRun: true,
+        opts: {
+          turnAdoptionLifecycle: {
+            admission: "exclusive",
+            onAdopted: () => {},
+            readQueuedEdit: async () => latest,
+          },
+        },
+      },
+    );
+    const recorder = expectDefined(source.userTurnTranscriptRecorder, "photo recorder");
+    const { createSteeredCliMessageInjection } =
+      await import("../../agents/cli-runner/execute-plugin.steered-transcript.js");
+    const cliHelpers = await import("../../agents/cli-runner/helpers.js");
+    const loadImages = vi.spyOn(cliHelpers, "loadCliPromptImages").mockResolvedValue([]);
+    const { MessageInjectionTargetUnavailableError } =
+      await import("./message-injection-authority.js");
+    let attempted: string | undefined;
+    const nativeQueue = vi.fn(async (text: string) => {
+      attempted = text;
+      throw new MessageInjectionTargetUnavailableError(
+        "native turn closed before submission",
+        "session_ended",
+      );
+    });
+    const injection = createSteeredCliMessageInjection({
+      getInjection: () => ({ isAvailable: () => true, queueMessage: nativeQueue }),
+      signal: new AbortController().signal,
+      context: {
+        params: { runId: key, workspaceDir: source.run.workspaceDir },
+        backendResolved: { id: "claude-cli" },
+      },
+    });
+    const currentInboundContext: QueuedSteeringContext = {
+      ...source.currentInboundContext,
+      text: source.currentInboundContext?.text ?? "",
+      refreshQueuedMessage: source.refreshQueuedMessage,
+    };
+    try {
+      await expect(
+        injection.queueMessage(
+          requireRunReplyAgentCall().commandBody,
+          {
+            images: source.images,
+            media: source.media,
+            imageOrder: source.imageOrder,
+            userTurnTranscriptRecorder: recorder,
+            currentInboundContext,
+          },
+          () => {},
+          "source-bound",
+        ),
+      ).rejects.toThrow("native turn closed before submission");
+    } finally {
+      loadImages.mockRestore();
     }
-    expect(followupRun.currentInboundContext?.text).toContain("Withdrawn quote");
-    expect(followupRun.currentInboundContext?.text).not.toContain("Quoted caption");
-    if (mode === "collect") {
-      expect(recorded).toHaveProperty("__openclaw.media", [
-        expect.objectContaining({ path: "/tmp/direct.png" }),
-        expect.objectContaining({ path: "/tmp/valid-quote.png" }),
-      ]);
-      expect(followupRun.mediaImageLayout?.slots).toEqual([
-        { kind: "inline", factIndex: 0 },
-        { kind: "inline", factIndex: 1 },
-      ]);
+    expect(nativeQueue).toHaveBeenCalledOnce();
+    expect(attempted).toContain(latest);
+    expect(recorder.hasPersisted()).toBe(false);
+    latest = `Final question. ${failedImageNote}`;
+    quote.withdraw();
+    const { submitted, recorded } = await submitPhotos(key, [source]);
+    expect(submitted.prompt).toContain("previous agent run was interrupted");
+    expect(submitted.prompt.split(failedImageNote)).toHaveLength(2);
+    expect(submitted.images).toEqual([]);
+    for (const text of [submitted.prompt, submitted.transcriptPrompt, recorded?.content]) {
+      expect(text).toContain(latest);
     }
+    expect(JSON.stringify({ media: submitted.media, recorded })).not.toContain("quoted.png");
   });
 
   it("projects partially hydrated current images into the runner and transcript layout", async () => {

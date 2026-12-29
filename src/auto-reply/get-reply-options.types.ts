@@ -215,7 +215,6 @@ export type GetReplyOptions = {
   images?: ImageContent[];
   imageOrder?: PromptImageOrderEntry[];
   media?: MediaFact[];
-  recoverWithheldMedia?: () => readonly MediaFact[];
   onPreparedAgentRunStart?: (start: PreparedAgentRunStart) => unknown;
   onRestartResumeSaved?: RestartResumeNotice;
   /**

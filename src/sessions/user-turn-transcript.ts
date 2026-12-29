@@ -43,7 +43,6 @@ import {
 import {
   applyUserTurnReplacementText,
   buildLateResolvedMediaMessage,
-  buildPersistedUserTurnMessage,
   resolvePersistedUserTurnMessage,
 } from "./user-turn-transcript.message.js";
 import {
@@ -627,7 +626,6 @@ export function createUserTurnTranscriptRecorder(
             acceptedPendingInputId ??= receipt.inputId;
             adoptPendingInput(receipt);
           };
-          const recoverMedia = params.recoverMedia;
           pendingInput = await stageUserTurnPendingInput(recorder, target, {
             ...options,
             runId,
@@ -638,29 +636,6 @@ export function createUserTurnTranscriptRecorder(
             retryCancelled: options.retryCancelled,
             replaySourceSessionKeys: params.pendingInputReplaySourceSessionKeys,
             message: projectUserTurnRequesterOrigin(candidate, requesterOrigin),
-            ...(recoverMedia
-              ? {
-                  recoverMedia: async () => {
-                    const recovered = await recoverMedia();
-                    const original = buildPersistedUserTurnMessage({
-                      media: recovered.media,
-                      mediaImageLayout: recovered.mediaImageLayout,
-                    });
-                    const metadata = { ...candidate["__openclaw"] };
-                    delete metadata.media;
-                    delete metadata.mediaImageLayout;
-                    Object.assign(metadata, original["__openclaw"]);
-                    return {
-                      message: projectUserTurnRequesterOrigin(
-                        { ...candidate, __openclaw: metadata },
-                        requesterOrigin,
-                      ),
-                      omittedFactIndexes: recovered.omittedFactIndexes,
-                      preparedLinks: recovered.preparedLinks,
-                    };
-                  },
-                }
-              : {}),
             onCommitted: adopt,
             inputAlreadyAccepted,
             prepareMessageAfterIdempotencyCheck: (next) =>

@@ -1,8 +1,6 @@
-import { readFile, unlink } from "node:fs/promises";
 import path from "node:path";
 import { debuglog } from "node:util";
-import { isRecord } from "@openclaw/normalization-core/record-coerce";
-import { assert, describe, expect, it, vi } from "vitest";
+import { expect, it, vi } from "vitest";
 import type { WhatsAppStructuredContactContext } from "../extensions/whatsapp/api.js";
 import {
   buildWhatsAppInboundTransportContext,
@@ -29,18 +27,14 @@ import {
 } from "../src/auto-reply/reply/queue.test-helpers.js";
 import { consumePendingGroupHistory } from "../src/auto-reply/reply/queue/ambient-context.js";
 import { clearFollowupQueue } from "../src/auto-reply/reply/queue/state.js";
-import { bindQueuedGroupHistory } from "../src/auto-reply/reply/queue/types.js";
+import {
+  bindQueuedGroupHistory,
+  type InternalFollowupRun,
+} from "../src/auto-reply/reply/queue/types.js";
 import { createMockTypingController } from "../src/auto-reply/reply/test-helpers.js";
 import type { ReplyPayload } from "../src/auto-reply/types.js";
-import {
-  listSessionPendingInputs,
-  loadTranscriptEvents,
-  upsertSessionEntryCore,
-} from "../src/config/sessions/session-accessor.js";
-import { usePendingInputRedeliveryFixture } from "../src/config/sessions/session-accessor.pending-input-redelivery.test-support.js";
 import type { OpenClawConfig } from "../src/config/types.openclaw.js";
 import { getChildLogger } from "../src/logging.js";
-import type { MediaFact } from "../src/media/media-facts.js";
 import { saveMediaBuffer } from "../src/media/store.js";
 import { buildChannelInboundEventContext } from "../src/plugin-sdk/channel-inbound.js";
 import {
@@ -49,15 +43,12 @@ import {
   stageActivePluginRegistry,
 } from "../src/plugins/runtime.js";
 import { resolveAgentRoute } from "../src/routing/resolve-route.js";
-import { settleUserTurnPendingInput } from "../src/sessions/user-turn-transcript-processing.js";
-import {
-  closeOpenClawAgentDatabasesAsync,
-  closeOpenClawAgentDatabasesForTest,
-} from "../src/state/openclaw-agent-db.js";
 import { createOutboundTestPlugin, createTestRegistry } from "../src/test-utils/channel-plugins.js";
 import { withOpenClawTestState } from "../src/test-utils/openclaw-test-state.js";
 
 it.each([
+  "photo-visible",
+  "photo-hidden",
   "standalone",
   "late-mentioned-edit",
   "reprojected-revert",
@@ -68,13 +59,9 @@ it.each([
   "quoted-contact",
   "revoked-contact",
   "newer-native-preview",
-  "quoted-photo",
-  "revoked-photo",
-  "wrong-sender-photo",
-  "direct-photo-with-quote",
 ] as const)("keeps queued WhatsApp quote context current (%s)", async (kind) => {
-  const isPhoto = kind.endsWith("photo") || kind === "direct-photo-with-quote";
-  const directPhoto = kind === "direct-photo-with-quote";
+  const isPhoto = kind === "photo-visible" || kind === "photo-hidden";
+  const hiddenPhoto = kind === "photo-hidden";
   const multipleQuestions = kind === "standalone" || kind === "late-mentioned-edit";
   const isLastContact = kind === "contact-last-without-preview";
   const revokedContact = kind === "revoked-contact";
@@ -108,13 +95,27 @@ it.each([
       channels: {
         whatsapp: {
           groupPolicy: "allowlist",
-          groupAllowFrom: ["+111", "+222"],
+          groupAllowFrom: hiddenPhoto ? ["+222"] : ["+111", "+222"],
+          ...(hiddenPhoto ? { contextVisibility: "allowlist" as const } : {}),
           groups: { [group]: { requireMention: true } },
         },
       },
     };
+    const photo = isPhoto
+      ? (
+          await saveMediaBuffer(
+            Buffer.from(
+              "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mP8/x8AAwMCAO+j5S8AAAAASUVORK5CYII=",
+              "base64",
+            ),
+            "image/png",
+            "inbound",
+          )
+        ).path
+      : undefined;
+    const contexts: Parameters<typeof buildInboundUserContext>[0][] = [];
     const backgroundTasks = new Set<Promise<unknown>>();
-    const queued: ReturnType<typeof createQueueTestRun>[] = [];
+    const queued: InternalFollowupRun[] = [];
     const projections: Array<() => ReturnType<typeof buildInboundUserContext>> = [];
     const requeues: Array<() => ReturnType<typeof createQueueTestRun>> = [];
     const handler = createWebOnMessageHandler({
@@ -130,17 +131,7 @@ it.each([
       backgroundTasks,
       replyResolver: async () => undefined,
       dispatchReplyFromConfig: async ({ ctx, replyOptions }) => {
-        if (isPhoto) {
-          expect(ctx.media).toMatchObject([
-            directPhoto
-              ? { path: "/tmp/direct-photo.png" }
-              : { path: "/tmp/quoted-photo.png", source: "quote" },
-          ]);
-          if (directPhoto) {
-            expect(ctx.media?.[0]?.source).toBeUndefined();
-          }
-          expect(ctx.media?.[0]?.messageId).toBeUndefined();
-        }
+        contexts.push(ctx);
         const project = () =>
           buildInboundUserContext(ctx, undefined, undefined, replyOptions?.pendingGroupHistory);
         const enqueue = () => {
@@ -181,11 +172,11 @@ it.each([
         admission: { conversation: { kind: "group", id: group }, sender: { id: "+" + sender } },
       });
     try {
-      const note = inbound(
-        "note",
-        isPhoto ? "<media:image>" : isContact ? "<contact>" : "Delivery is Thursday",
-        "111",
-      );
+      const note = inbound("note", isContact ? "<contact>" : "Delivery is Thursday", "111");
+      if (photo) {
+        note.payload.body = "<media:image>";
+        note.payload.media = { path: photo, type: "image/png", kind: "image" };
+      }
       if (isContact) {
         note.payload.channelStructuredContext = [
           { label: "WhatsApp contact", source: "whatsapp", type: "contact", payload: contact },
@@ -212,15 +203,17 @@ it.each([
       }
       const edit = inbound("note", "Delivery is Friday", "111");
       edit.event.revision = "edit";
-      const questionText = isContact
-        ? "What name and numbers are on this card?"
-        : "Which day is delivery?";
+      const questionText = isPhoto
+        ? "Describe this photo"
+        : isContact
+          ? "What name and numbers are on this card?"
+          : "Which day is delivery?";
       const question = inbound("ask", "@123 " + questionText, "222");
       question.quote = {
         context: {
           id: "note",
           body: isPhoto
-            ? ""
+            ? "<media:image>"
             : quotedContact
               ? "<contact>"
               : isContact
@@ -230,24 +223,35 @@ it.each([
                   : "Delivery is Thursday",
           sender: { jid: "111@s.whatsapp.net", label: "Alice" },
           ...(quotedContact ? { contact } : {}),
-          ...(isPhoto ? { media: { contentType: "image/png", kind: "image" as const } } : {}),
         },
       };
-      if (isPhoto) {
-        question.payload.media = directPhoto
-          ? { path: "/tmp/direct-photo.png", type: "image/png", kind: "image" }
-          : {
-              path: "/tmp/quoted-photo.png",
-              type: "image/png",
-              kind: "image",
-              source: "quote",
-            };
+      if (photo) {
+        question.payload.media = { path: photo, type: "image/png", kind: "image", source: "quote" };
       }
       await handler(question);
-      if (kind === "revoked-photo" || kind === "wrong-sender-photo" || directPhoto) {
-        const revoke = inbound("note", "", kind === "wrong-sender-photo" ? "222" : "111");
-        revoke.event.revision = "revoke";
-        await handler(revoke);
+      if (isPhoto) {
+        expect(queued).toHaveLength(1);
+        const ctx = contexts[0];
+        expect(ctx?.media).toEqual([expect.objectContaining({ path: photo })]);
+        if (hiddenPhoto) {
+          expect(ctx?.ReplyToId).toBeUndefined();
+          expect(ctx?.media?.[0]).not.toHaveProperty("source");
+        } else {
+          expect(ctx?.media?.[0]?.source).toBe("quote");
+          const target = queued[0]?.pendingGroupHistory?.replyTarget;
+          expect(target).toBeDefined();
+          for (const sender of ["222", "111"]) {
+            const revoked = inbound("note", "", sender);
+            revoked.event.revision = "revoke";
+            await handler(revoked);
+            if (sender === "222") {
+              expect(target?.snapshot?.()).toBeUndefined();
+            } else {
+              expect(target?.snapshot?.()).toMatchObject({ messageId: "note", body: null });
+            }
+          }
+        }
+        return;
       }
       if (revokedContact) {
         const revoke = inbound("note", "", "111");
@@ -259,11 +263,11 @@ it.each([
         secondQuestion.quote = question.quote;
         await handler(secondQuestion);
       }
-      if (!isContact && !nativePreviewIsNewer && !isPhoto) {
+      if (!isContact && !nativePreviewIsNewer) {
         await handler(edit);
       }
       expect(queued).toHaveLength(multipleQuestions ? 2 : 1);
-      if (!isContact && !nativePreviewIsNewer && !isPhoto) {
+      if (!isContact && !nativePreviewIsNewer) {
         for (const project of projections) {
           const { text } = project();
           expect(text).not.toContain("Thursday");
@@ -287,14 +291,7 @@ it.each([
       });
       expect(prompt).toContain(questionText);
       expect(prompt).toContain('"message_id":"note","sender_label":"Alice"');
-      if (isPhoto) {
-        const snapshot = projections[0]!().pendingGroupHistory?.replyTarget?.snapshot?.();
-        if (kind === "revoked-photo" || directPhoto) {
-          expect(snapshot).toMatchObject({ messageId: "note", body: null });
-        } else {
-          expect(snapshot?.body).not.toBeNull();
-        }
-      } else if (revokedContact) {
+      if (revokedContact) {
         for (const text of [prompt, ...projections.map((project) => project().text)]) {
           expect(text).not.toMatch(/Dispatch Desk|\+12025550110|\+12025550120/);
         }
@@ -513,178 +510,6 @@ it("applies the source quote mode to queued WhatsApp answers, never to a separat
       ]);
     } finally {
       rollbackStagedPluginRegistry(previous);
-    }
-  });
-});
-
-describe("accepted WhatsApp input redelivery", () => {
-  const { sessionId, scope, storedRow, setProvider, attempt, failFirstAppend, failAppend } =
-    usePendingInputRedeliveryFixture();
-
-  it.each([false, true])("recovers released quote media (hidden=%s)", async (hidden) => {
-    setProvider("whatsapp");
-    await upsertSessionEntryCore(scope(), { sessionId, updatedAt: 1 });
-    const preparePhoto = async (quoted: boolean) => {
-      const saved = await saveMediaBuffer(
-        Buffer.from(
-          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mP8/x8AAwMCAO+j5S8AAAAASUVORK5CYII=",
-          "base64",
-        ),
-        "image/png",
-        "inbound",
-        undefined,
-        "photo.png",
-      );
-      let media: MediaFact[] | undefined;
-      let recoverWithheldMedia: (() => readonly MediaFact[]) | undefined;
-      let visibleContext = "";
-      const backgroundTasks = new Set<Promise<unknown>>();
-      const handler = createWebOnMessageHandler({
-        cfg: {
-          channels: {
-            whatsapp: {
-              contextVisibility: hidden ? "allowlist" : "all",
-              groupPolicy: "allowlist",
-              groupAllowFrom: ["+222"],
-              groups: { "123@g.us": { requireMention: true } },
-            },
-          },
-        },
-        buildContext: buildChannelInboundEventContext,
-        replyLogger: getChildLogger(),
-        verbose: false,
-        connectionId: "photo-redelivery",
-        maxMediaBytes: 1024,
-        groupHistoryLimit: 0,
-        groupHistories: new Map(),
-        groupMemberNames: new Map(),
-        backgroundTasks,
-        replyResolver: async () => undefined,
-        dispatchReplyFromConfig: async ({ ctx, replyOptions }) => {
-          media = ctx.media ?? [];
-          recoverWithheldMedia = replyOptions?.recoverWithheldMedia;
-          visibleContext = JSON.stringify(ctx);
-          return { queuedFinal: false, counts: { final: 0, block: 0, tool: 0 } };
-        },
-      });
-      const photo = {
-        path: saved.path,
-        type: "image/png",
-        kind: "image" as const,
-        ...(quoted ? { source: "quote" as const, messageId: "alice-photo" } : {}),
-      };
-      await handler(
-        createTestWebInboundMessage({
-          event: { id: "42" },
-          payload: { body: "what is in this photo?", media: photo },
-          platform: {
-            chatJid: "123@g.us",
-            senderJid: "222@s.whatsapp.net",
-            selfJid: "123@s.whatsapp.net",
-          },
-          group: { mentions: { jids: ["123@s.whatsapp.net"] } },
-          admission: { conversation: { kind: "group", id: "123@g.us" }, sender: { id: "+222" } },
-          quote: {
-            context: {
-              id: "alice-photo",
-              body: "",
-              sender: { jid: "111@s.whatsapp.net", label: "Alice" },
-              media: { contentType: "image/png", kind: "image" },
-            },
-          },
-        }),
-      );
-      await Promise.all(backgroundTasks);
-      assert(media);
-      expect(media).toHaveLength(hidden && quoted ? 0 : 1);
-      if (hidden && quoted) {
-        expect(visibleContext).not.toContain(saved.path);
-      }
-      const visibleMedia = media;
-      const readWithheld = recoverWithheldMedia;
-      const recoverMedia = readWithheld
-        ? vi.fn(async () => ({
-            media: [...readWithheld(), ...visibleMedia],
-            omittedFactIndexes: [0],
-          }))
-        : undefined;
-      return { media, path: saved.path, recoverMedia };
-    };
-    const original = await preparePhoto(false);
-    const receipt = await failFirstAppend(original.media);
-    expect(receipt).toMatchObject({ state: "cancelled" });
-    await closeOpenClawAgentDatabasesAsync();
-    closeOpenClawAgentDatabasesForTest();
-    await unlink(original.path);
-    expect(storedRow()).toEqual(receipt);
-    let fresh = await preparePhoto(true);
-    let redelivery = attempt("ingress-attempt-2", fresh.media, undefined, true, "42", undefined, {
-      recoverMedia: fresh.recoverMedia,
-    });
-    expect(await redelivery.stage()).toBe(true);
-    expect(storedRow()).toEqual({ ...receipt, run_id: "ingress-attempt-2", state: "queued" });
-    if (hidden) {
-      expect(fresh.recoverMedia).toHaveBeenCalledOnce();
-      expect(await redelivery.recorder.resolveMessage()).not.toHaveProperty("__openclaw.media");
-      const pending = await listSessionPendingInputs(scope());
-      expect(pending.items).toHaveLength(1);
-      expect(pending.items[0]?.message).not.toHaveProperty("__openclaw.media");
-      const failure = await failAppend(redelivery.recorder);
-      await settleUserTurnPendingInput(redelivery.recorder, undefined, failure);
-      await closeOpenClawAgentDatabasesAsync();
-      closeOpenClawAgentDatabasesForTest();
-      const next = await preparePhoto(true);
-      expect(next.path).not.toBe(fresh.path);
-      fresh = next;
-      redelivery = attempt("ingress-attempt-2b", fresh.media, undefined, true, "42", undefined, {
-        recoverMedia: fresh.recoverMedia,
-      });
-      expect(await redelivery.stage()).toBe(true);
-      expect(storedRow()).toMatchObject({
-        input_id: receipt?.input_id,
-        request_hash: receipt?.request_hash,
-      });
-      expect(await redelivery.recorder.resolveMessage()).not.toHaveProperty("__openclaw.media");
-    }
-    await redelivery.recorder.persistApproved();
-    await settleUserTurnPendingInput(redelivery.recorder);
-    expect((await listSessionPendingInputs(scope())).items).toEqual([]);
-    await closeOpenClawAgentDatabasesAsync();
-    closeOpenClawAgentDatabasesForTest();
-    fresh.recoverMedia?.mockClear();
-    const duplicate = attempt("ingress-attempt-3", fresh.media, undefined, true, "42", undefined, {
-      recoverMedia: fresh.recoverMedia,
-    });
-    await duplicate.stage();
-    await duplicate.recorder.validateCommittedReplay?.();
-    await duplicate.recorder.persistApproved();
-    await settleUserTurnPendingInput(duplicate.recorder);
-    const messages = (await loadTranscriptEvents(scope())).filter(
-      (event) => isRecord(event) && event.type === "message",
-    );
-    expect(messages).toHaveLength(1);
-    expect(JSON.stringify(messages)).not.toContain('"messageId":"alice-photo"');
-    expect((await readFile(fresh.path)).length).toBeGreaterThan(0);
-    if (hidden) {
-      expect(fresh.recoverMedia).not.toHaveBeenCalled();
-      expect(JSON.stringify(messages)).not.toContain("image/png");
-      expect(await duplicate.recorder.resolveMessage()).not.toHaveProperty("__openclaw.media");
-      const freshHidden = attempt(
-        "fresh-hidden",
-        fresh.media,
-        undefined,
-        true,
-        "fresh-question",
-        undefined,
-        {
-          recoverMedia: fresh.recoverMedia,
-        },
-      );
-      expect(await freshHidden.stage()).toBe(true);
-      expect(fresh.recoverMedia).not.toHaveBeenCalled();
-      await freshHidden.recorder.persistApproved();
-      await settleUserTurnPendingInput(freshHidden.recorder);
-      expect(await freshHidden.recorder.resolveMessage()).not.toHaveProperty("__openclaw.media");
     }
   });
 });

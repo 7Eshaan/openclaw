@@ -38,8 +38,6 @@ export type SessionPendingInputWorkerFacts = {
   idempotencyKey: string;
   lifecycleGeneration: string;
   messageJson: string;
-  omittedMediaFactIndexes?: readonly number[];
-  mediaTextProjection?: Readonly<{ source: string; visible: string }>;
   redeliveredMedia?: readonly ({ path: string; url?: string; workspaceDir?: string } | undefined)[];
   mentionInvitation?: SessionMentionInvitation;
   preparedAuthority?: true;

@@ -1,9 +1,5 @@
 import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
 import type { AgentRunTerminalOutcome } from "../../agents/agent-run-terminal-outcome.types.js";
-import {
-  readPersistedMediaImageLayout,
-  remapMediaImageLayout,
-} from "../../agents/embedded-agent-runner/run/prompt-image-metadata.js";
 import { MAX_PAYLOAD_BYTES } from "../../gateway/payload-limits.js";
 import { isExecCompletionInputProvenance } from "../../sessions/input-provenance.js";
 import type { PersistedUserTurnMessage } from "../../sessions/user-turn-input.types.js";
@@ -24,8 +20,6 @@ import type {
 export function parseSessionPendingInputMessage(
   messageJson: string,
   locations?: SessionPendingInputWorkerFacts["redeliveredMedia"],
-  omittedFactIndexes?: readonly number[],
-  textProjection?: SessionPendingInputWorkerFacts["mediaTextProjection"],
 ): PersistedUserTurnMessage {
   const value: unknown = JSON.parse(messageJson);
   if (asOptionalRecord(value)?.role !== "user") {
@@ -58,59 +52,7 @@ export function parseSessionPendingInputMessage(
     }
   }
   // SAFETY: only typed admission writes this JSON; parsing preserves its canonical message shape.
-  return projectPendingInputMedia(
-    value as PersistedUserTurnMessage,
-    omittedFactIndexes,
-    textProjection,
-  );
-}
-
-export function projectPendingInputMedia(
-  message: PersistedUserTurnMessage,
-  omittedFactIndexes: readonly number[] | undefined,
-  textProjection?: SessionPendingInputWorkerFacts["mediaTextProjection"],
-): PersistedUserTurnMessage {
-  if (!omittedFactIndexes?.length) {
-    return message;
-  }
-  const media = message["__openclaw"]?.media;
-  if (
-    !Array.isArray(media) ||
-    omittedFactIndexes.some(
-      (index) => !Number.isSafeInteger(index) || index < 0 || index >= media.length,
-    )
-  ) {
-    throw new Error("Pending input media projection does not match its accepted facts");
-  }
-  if (textProjection && message.content !== textProjection.source) {
-    throw new Error("Pending input text projection does not match its accepted content");
-  }
-  const omitted = new Set(omittedFactIndexes);
-  const kept = new Map<number, number>();
-  const remaining = media.filter((_fact, index) => {
-    if (omitted.has(index)) {
-      return false;
-    }
-    kept.set(index, kept.size);
-    return true;
-  });
-  const layout = remapMediaImageLayout(readPersistedMediaImageLayout(message), kept);
-  const metadata = { ...message["__openclaw"] };
-  delete metadata.media;
-  delete metadata.mediaImageLayout;
-  delete metadata.modelPromptProjection;
-  if (remaining.length) {
-    metadata.media = remaining;
-  }
-  if (layout && (layout.slots.length || layout.suppressedFactIndexes?.length)) {
-    metadata.mediaImageLayout = layout;
-  }
-  const { __openclaw: _metadata, ...rest } = message;
-  return {
-    ...rest,
-    ...(textProjection ? { content: textProjection.visible } : {}),
-    ...(Object.keys(metadata).length ? { __openclaw: metadata } : {}),
-  };
+  return value as PersistedUserTurnMessage;
 }
 
 export function projectSessionPendingInputCustody(

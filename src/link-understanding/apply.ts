@@ -13,7 +13,6 @@ import { CLI_OUTPUT_MAX_BUFFER } from "../media-understanding/defaults.js";
 import { resolveScopeDecision, resolveTimeoutMs } from "../media-understanding/resolve.js";
 import { runCommandWithTimeout } from "../process/exec.js";
 import { DEFAULT_LINK_TIMEOUT_SECONDS, DEFAULT_MAX_LINKS } from "./defaults.js";
-import { formatLinkUnderstandingBody } from "./format.js";
 
 const BARE_LINK_RE = /https?:\/\/\S+/gi;
 
@@ -241,7 +240,11 @@ export async function applyLinkUnderstanding(params: {
       return [...retained.values()].join("\n");
     });
   }
-  const enrich = (body?: string) => formatLinkUnderstandingBody(body, outputs);
+  const suffix = outputs.join("\n");
+  const enrich = (body?: string) => {
+    const base = (body ?? "").trim();
+    return base ? `${base}\n\n${suffix}` : suffix;
+  };
   params.ctx.agentText = enrich(params.ctx.agentText ?? params.ctx.BodyForAgent ?? params.ctx.Body);
   params.ctx.Body = enrich(params.ctx.Body);
   if (params.ctx.MediaUnderstandingTranscriptText !== undefined) {

@@ -17,14 +17,7 @@ export function bindPendingInputMentionInvitation(
   if (!owner || owner.consumed || owner.mentionInvitation) {
     return;
   }
-  const prepared = prepare(
-    parseSessionPendingInputMessage(
-      owner.messageJson,
-      owner.redeliveredMedia,
-      owner.omittedMediaFactIndexes,
-      owner.mediaTextProjection,
-    ),
-  );
+  const prepared = prepare(parseSessionPendingInputMessage(owner.messageJson));
   if (prepared) {
     owner.mentionInvitation = structuredClone(prepared.invitation);
     owner.assertMentionInvitationCurrent = prepared.assertCurrent;
@@ -69,8 +62,6 @@ export function copySessionPendingInputWorkerFacts(
     lifecycleGeneration: owner.lifecycleGeneration,
     messageJson: owner.messageJson,
     redeliveredMedia: owner.redeliveredMedia,
-    omittedMediaFactIndexes: owner.omittedMediaFactIndexes,
-    mediaTextProjection: owner.mediaTextProjection,
     mentionInvitation: owner.mentionInvitation,
     preparedAuthority:
       owner.authority || owner.sources?.some((source) => source.authority) ? true : undefined,

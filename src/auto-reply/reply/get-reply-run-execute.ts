@@ -52,7 +52,6 @@ import type { OriginatingChannelType } from "../templating.js";
 import { resolveReplyScheduledToolPolicy } from "./agent-runner-run-params.js";
 import { resolveCurrentTurnImages } from "./current-turn-images.js";
 import { resolveEffectiveReplyRoute } from "./effective-reply-route.js";
-import { hasLinkCandidate } from "./get-reply-preprocessing.js";
 import type { PreparedReplyRunAdmission } from "./get-reply-run-admission.js";
 import {
   buildPersistedMediaImageLayout,
@@ -68,7 +67,6 @@ import {
   logReplyCronOwnerWithoutAuthority,
 } from "./get-reply-run.cron-requester.js";
 import { hasInboundAudio } from "./inbound-media.js";
-import { normalizeInboundTextNewlines } from "./inbound-text.js";
 import { normalizeMessageTimestampMs } from "./message-timestamp.js";
 import { resolveOriginMessageProvider } from "./origin-routing.js";
 import {
@@ -411,45 +409,9 @@ export async function executePreparedReplyRun(
     (userTurnInput
       ? createUserTurnTranscriptRecorder({
           input: userTurnInput,
-          ...(opts?.recoverWithheldMedia
-            ? {
-                recoverMedia: async () => {
-                  const withheld = opts.recoverWithheldMedia?.() ?? [];
-                  const rawContext = { ...ctx, media: [...withheld, ...ctxMediaForPersistence] };
-                  const imageIndexes = withheld.flatMap((fact, index) =>
-                    isImageMediaFact(fact) && fact.hydrationSuppressed !== true ? [index] : [],
-                  );
-                  const media = [...rawContext.media, ...(opts.media ?? [])];
-                  return {
-                    media,
-                    mediaImageLayout: buildPersistedMediaImageLayout({
-                      ctx: rawContext,
-                      media,
-                      ctxMediaCount: rawContext.media.length,
-                      imageOrder: [
-                        ...imageIndexes.map(() => "inline" as const),
-                        ...(currentTurnImages.imageOrder ?? []),
-                      ],
-                      imageSourceIndexes: [
-                        ...imageIndexes,
-                        ...(currentTurnImages.imageSourceIndexes ?? []).map((index) =>
-                          index === undefined ? undefined : index + withheld.length,
-                        ),
-                      ],
-                    }),
-                    omittedFactIndexes: withheld.map((_fact, index) => index),
-                    preparedLinks:
-                      sessionCtx.LinkUnderstanding?.map(normalizeInboundTextNewlines) ??
-                      (hasLinkCandidate({
-                        agentText: ctx.agentText ?? ctx.BodyForAgent ?? ctx.Body,
-                      })
-                        ? []
-                        : undefined),
-                  };
-                },
-              }
-            : {}),
-          resolveInput: userTurnMediaForPersistence.some((fact) => fact.source === "quote")
+          resolveInput: userTurnMediaForPersistence.some(
+            (fact) => fact.source === "quote" && isImageMediaFact(fact),
+          )
             ? () => userTurnInput
             : undefined,
           inputAlreadyAccepted: true,

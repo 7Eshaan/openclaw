@@ -37,7 +37,7 @@ export async function stageUserTurnPendingInput(
 ): ReturnType<typeof stageSessionPendingInput> {
   using phase = observeDiagnosticsTimelinePhases("persist.stage.runtimeTarget");
   const config = target.config;
-  const { storageTarget, recoverMedia, ...stageOptions } = options;
+  const { storageTarget, ...stageOptions } = options;
   const runtimeTarget =
     storageTarget ?? (await resolveSessionTranscriptRuntimeTarget(target, config));
   phase.mark("persist.stage.custody");
@@ -57,26 +57,6 @@ export async function stageUserTurnPendingInput(
       { ...target, ...runtimeTarget },
       {
         ...stageOptions,
-        ...(recoverMedia
-          ? {
-              recoverMedia: async (accepted) => {
-                const recovered = await recoverMedia(accepted);
-                const recoveredFacts = recovered.message["__openclaw"]?.media;
-                const acceptedFacts = accepted["__openclaw"]?.media;
-                const recoveredIdentity = Array.isArray(recoveredFacts)
-                  ? await (
-                      await import("../media/inbound-media-identity.js")
-                    ).identifyRecoveredInboundMedia(
-                      recoveredFacts,
-                      Array.isArray(acceptedFacts) ? acceptedFacts : [],
-                      recovered.omittedFactIndexes,
-                      target.cwd,
-                    )
-                  : undefined;
-                return { ...recovered, sourceMedia: recoveredIdentity };
-              },
-            }
-          : {}),
         sourceMedia,
         reattachInputId: replay?.target.inputId ?? options.reattachInputId,
         assertFreshInputCurrent: recorder.assertOriginalInputCommit,

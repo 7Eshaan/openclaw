@@ -119,7 +119,7 @@ export async function enrichWhatsAppInboundMessage(params: {
     });
   }
   if (!mediaPath && !mediaKind && replyContext?.media) {
-    mediaSource = "quote";
+    mediaSource = replyContext.media.kind === "image" ? "quote" : undefined;
     try {
       saveInboundMedia(
         await downloadQuotedInboundMedia(msg as proto.IWebMessageInfo, sock, maxBytes),

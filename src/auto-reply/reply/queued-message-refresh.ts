@@ -1,8 +1,7 @@
 import { formatMediaUnderstandingBody } from "../../../packages/media-understanding-common/src/format.js";
-import { remapMediaImageLayout } from "../../agents/embedded-agent-runner/run/prompt-image-metadata.js";
 import { racePromiseWithAbortSignal } from "../../infra/abort-signal.js";
 import type { ImageContent } from "../../llm/types.js";
-import type { MediaFact } from "../../media/media-facts.js";
+import { isImageMediaFact, type MediaFact } from "../../media/media-facts.js";
 import type { UserTurnInput } from "../../sessions/user-turn-input.types.js";
 import { MEDIA_ONLY_USER_TEXT } from "../../sessions/user-turn-media.js";
 import { buildInboundMediaNoteProjection } from "../media-note.js";
@@ -114,7 +113,11 @@ export function bindQueuedMessageRefresh(
 }
 
 function belongsToQuotedSource(fact: MediaFact, messageId: string): boolean {
-  return fact.source === "quote" && (fact.messageId === undefined || fact.messageId === messageId);
+  return (
+    fact.source === "quote" &&
+    isImageMediaFact(fact) &&
+    (fact.messageId === undefined || fact.messageId === messageId)
+  );
 }
 
 function omitQuotedMedia(
@@ -133,14 +136,25 @@ function omitQuotedMedia(
   });
   let inlineIndex = 0;
   const retainedImages: ImageContent[] = [];
-  for (const slot of layout?.slots ?? []) {
+  const slots = layout?.slots.flatMap((slot) => {
     const image = slot.kind === "inline" ? images[inlineIndex++] : undefined;
-    if (image && (slot.factIndex === undefined || kept.has(slot.factIndex))) {
+    const factIndex = slot.factIndex === undefined ? undefined : kept.get(slot.factIndex);
+    if (slot.factIndex !== undefined && factIndex === undefined) {
+      return [];
+    }
+    if (image) {
       retainedImages.push(image);
     }
-  }
+    return [{ ...slot, ...(factIndex === undefined ? {} : { factIndex }) }];
+  });
   retainedImages.push(...images.slice(inlineIndex));
-  const mediaImageLayout = remapMediaImageLayout(layout, kept);
+  const suppressedFactIndexes = layout?.suppressedFactIndexes?.flatMap((index) => {
+    const remapped = kept.get(index);
+    return remapped === undefined ? [] : [remapped];
+  });
+  const mediaImageLayout = slots
+    ? { slots, ...(suppressedFactIndexes?.length ? { suppressedFactIndexes } : {}) }
+    : undefined;
   return {
     media: remaining,
     images: retainedImages,
@@ -159,7 +173,11 @@ export function bindQueuedQuotedMediaRefresh(
 ): void {
   const recorder = source.userTurnTranscriptRecorder;
   const target = source.pendingGroupHistory?.replyTarget;
-  if (!recorder || !target?.snapshot || !params.media.some((fact) => fact.source === "quote")) {
+  if (
+    !recorder ||
+    !target?.snapshot ||
+    !params.media.some((fact) => fact.source === "quote" && isImageMediaFact(fact))
+  ) {
     return;
   }
   const refresh = source.refreshQueuedMessage;

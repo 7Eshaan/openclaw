@@ -271,7 +271,8 @@ export async function prepareWhatsAppInboundContext(params: {
       groupSystemPrompt: params.groupSystemPrompt,
       channelStructuredContext: params.msg.payload.channelStructuredContext,
     },
-    media: params.msg.payload.media?.source === "quote" ? undefined : media,
+    media:
+      params.msg.payload.media?.source === "quote" && params.visibleReplyTo ? undefined : media,
     messageId: eventId,
     timestamp: params.msg.event.timestamp,
     from: conversationId,
@@ -327,9 +328,6 @@ export async function prepareWhatsAppInboundContext(params: {
     },
   } satisfies BuildChannelInboundEventContextParams;
   return {
-    ...(params.msg.payload.media?.source === "quote" && !params.visibleReplyTo && media.length
-      ? { recoverWithheldMedia: () => media }
-      : {}),
     inbound,
     turnInput: {
       id: eventId,

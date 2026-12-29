@@ -96,33 +96,6 @@ const sectionByKind = {
   { title: string; label: "Transcript" | "Description" }
 >;
 
-function formatMediaUnderstandingSection(
-  kind: MediaUnderstandingOutput["kind"],
-  text: string,
-  userText?: string,
-  suffix = "",
-): string {
-  const section = sectionByKind[kind];
-  const userSection = userText ? `User text:\n${userText}\n` : "";
-  return `[${section.title}${suffix}]\n${userSection}${section.label}:\n${text}`;
-}
-
-export function isSingleImageDescriptionBody(
-  body: string,
-  userText: string,
-  singleParagraph = false,
-): boolean {
-  const prefix = formatMediaUnderstandingSection("image.description", "", userText.trim());
-  const delimiter = `\n${sectionByKind["image.description"].label}:\n`;
-  return (
-    body.trim() === body &&
-    body.indexOf(delimiter) === body.lastIndexOf(delimiter) &&
-    body.startsWith(prefix) &&
-    body.slice(prefix.length).trim().length > 0 &&
-    (!singleParagraph || !body.slice(prefix.length).includes("\n\n"))
-  );
-}
-
 export function formatMediaUnderstandingBody(params: {
   body?: string;
   outputs: MediaUnderstandingOutput[];
@@ -161,14 +134,9 @@ function formatMediaUnderstandingSections(params: {
     const next = (seen.get(output.kind) ?? 0) + 1;
     seen.set(output.kind, next);
     const suffix = count > 1 ? ` ${next}/${count}` : "";
-    sections.push(
-      formatMediaUnderstandingSection(
-        output.kind,
-        output.text,
-        outputs.length === 1 ? userText : undefined,
-        suffix,
-      ),
-    );
+    const section = sectionByKind[output.kind];
+    const userSection = outputs.length === 1 && userText ? `User text:\n${userText}\n` : "";
+    sections.push(`[${section.title}${suffix}]\n${userSection}${section.label}:\n${output.text}`);
   }
 
   return sections.join("\n\n").trim();

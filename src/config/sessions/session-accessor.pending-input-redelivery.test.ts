@@ -2,16 +2,19 @@ import { readFile, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { sha256Hex } from "@openclaw/normalization-core/node-crypto";
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
-import { assert, expect, it, vi } from "vitest";
+import { afterEach, assert, beforeEach, expect, it, vi } from "vitest";
+import { useSqliteWorkerFault } from "../../../test/helpers/sqlite-worker-fault.js";
 import { resolveMediaFactLocalRef } from "../../agents/embedded-agent-runner/run/images.media-refs.js";
 import { createQueueTestRun } from "../../auto-reply/reply/queue.test-helpers.js";
 import { createCollectUserTurnTranscriptRecorder } from "../../auto-reply/reply/queue/envelope.js";
+import { buildChannelSourceTurnId } from "../../auto-reply/reply/source-turn-id.js";
 import { stageSandboxMedia } from "../../auto-reply/reply/stage-sandbox-media.js";
 import type { MsgContext } from "../../auto-reply/templating.js";
 import { readChatPendingInputs } from "../../gateway/server-methods/chat-pending-inputs.js";
 import { identifyInboundMedia } from "../../media/inbound-media-identity.js";
 import { readPersistedMediaFacts, type MediaFact } from "../../media/media-facts.js";
 import { resolveInboundMediaReference } from "../../media/media-reference.js";
+import { getMediaDir } from "../../media/store-path.js";
 import { saveMediaBuffer } from "../../media/store.js";
 import { settleUserTurnPendingInput } from "../../sessions/user-turn-transcript-processing.js";
 import { createUserTurnTranscriptRecorder } from "../../sessions/user-turn-transcript.js";
@@ -20,28 +23,40 @@ import {
   closeOpenClawAgentDatabasesForTest,
   openOpenClawAgentDatabase,
 } from "../../state/openclaw-agent-db.js";
+import { clearRuntimeConfigSnapshot, setRuntimeConfigSnapshot } from "../runtime-snapshot.js";
 import {
   listSessionPendingInputs,
   loadTranscriptEvents,
   upsertSessionEntryCore,
 } from "./session-accessor.js";
-import { usePendingInputRedeliveryFixture } from "./session-accessor.pending-input-redelivery.test-support.js";
 import { sourceTurnMediaRequestHash } from "./session-accessor.pending-input-request.js";
 import { resolveSqliteScope, toDatabaseOptions } from "./session-accessor.sqlite-scope.js";
 import { parseSessionPendingInputMessage } from "./session-pending-input-value.js";
+import { useTempSessionsFixture } from "./test-helpers.js";
 
-const {
-  fixture,
+const transcriptFault = useSqliteWorkerFault([
+  {
+    name: "reject_transcript_append",
+    match: /^insert into transcript_events\b/u,
+    sql: `CREATE TEMP TRIGGER reject_transcript_append BEFORE INSERT ON main.transcript_events
+      BEGIN SELECT RAISE(ABORT, 'UNIQUE constraint failed: transcript_events.seq'); END`,
+  },
+]);
+const fixture = useTempSessionsFixture("pending-input-redelivery-");
+const sessionId = "redelivery-session";
+let provider: string;
+const scope = () => ({
+  agentId: "main",
+  sessionKey: `agent:main:${provider}:direct:111`,
   sessionId,
-  scope,
-  storedRow,
-  provider,
-  setProvider,
-  attempt,
-  failFirstAppend,
-  failAppend,
-  answer,
-} = usePendingInputRedeliveryFixture();
+  storePath: fixture.storePath(),
+});
+const storedRow = () =>
+  openOpenClawAgentDatabase(toDatabaseOptions(resolveSqliteScope(scope())))
+    .db.prepare(
+      "SELECT input_id, run_id, state, consumed_event_id, request_hash, message_json FROM session_pending_inputs",
+    )
+    .get();
 const download = async (bytes = "jpeg", stage = true, workspaceOnly = false) => {
   const saved = await saveMediaBuffer(
     Buffer.from(bytes),
@@ -57,7 +72,7 @@ const download = async (bytes = "jpeg", stage = true, workspaceOnly = false) => 
     fileName: "holiday.jpg",
     sizeBytes: 4,
   };
-  const ctx: MsgContext = { Provider: provider(), media: [fact] };
+  const ctx: MsgContext = { Provider: provider, media: [fact] };
   if (stage) {
     await stageSandboxMedia({
       requireWorkspaceOnly: workspaceOnly,
@@ -81,6 +96,78 @@ const download = async (bytes = "jpeg", stage = true, workspaceOnly = false) => 
   };
 };
 
+beforeEach(async () => {
+  provider = "telegram";
+  const stateDir = path.resolve(fixture.sessionsDir(), "../../..");
+  vi.stubEnv("OPENCLAW_HOME", stateDir);
+  vi.stubEnv("OPENCLAW_STATE_DIR", undefined);
+  vi.stubEnv("OPENCLAW_CONFIG_PATH", path.join(stateDir, "config", "openclaw.json"));
+  expect(getMediaDir()).toBe(path.join(stateDir, "config", "media"));
+  setRuntimeConfigSnapshot({ session: { store: fixture.storePath() } });
+  await upsertSessionEntryCore(scope(), { sessionId, updatedAt: 1 });
+});
+afterEach(async () => {
+  await closeOpenClawAgentDatabasesAsync();
+  closeOpenClawAgentDatabasesForTest();
+  clearRuntimeConfigSnapshot();
+  vi.unstubAllEnvs();
+});
+
+// Mirrors get-reply-run-execute for a durable channel turn; each delivery mints a run.
+const attempt = (
+  runId: string,
+  media?: MediaFact[],
+  text = "what is in this photo?",
+  reclaimCancelledSourceTurn = true,
+  messageId = "42",
+  senderId?: string,
+) => {
+  const recorder = createUserTurnTranscriptRecorder({
+    reclaimCancelledSourceTurn,
+    target: () => ({
+      ...scope(),
+      cwd: path.resolve(fixture.sessionsDir(), "../../../workspace"),
+      sessionEntry: { sessionId, updatedAt: 1 },
+    }),
+    input: {
+      text,
+      ...(senderId ? { sender: { id: senderId } } : {}),
+      idempotencyKey: buildChannelSourceTurnId({
+        provider,
+        conversationId: "111",
+        messageId,
+      }),
+      media,
+    },
+  });
+  return { recorder, stage: () => recorder.stageApproved!({ runId, assertCurrent: () => {} }) };
+};
+const failFirstAppend = async (
+  media?: MediaFact[],
+  endCause?: "user-stop",
+  reclaim = true,
+  text?: string,
+) => {
+  const original = attempt("ingress-attempt-1", media, text, reclaim);
+  expect(await original.stage()).toBe(true);
+  transcriptFault.enable();
+  const failure = await original.recorder.persistApproved().catch((error: unknown) => error);
+  transcriptFault.disable();
+  expect(String(failure)).toContain("UNIQUE constraint failed");
+  if (endCause) {
+    original.recorder.finishPendingInput!("cancelled", endCause);
+    await original.recorder.waitForPendingInputSettlement?.();
+  } else {
+    await settleUserTurnPendingInput(original.recorder, undefined, failure);
+  }
+  return storedRow();
+};
+const answer = async (media?: MediaFact[]) => {
+  const redelivery = attempt("ingress-attempt-2", media);
+  expect(await redelivery.stage()).toBe(true);
+  return redelivery;
+};
+
 it.each([
   ["telegram", true],
   ["discord", true],
@@ -88,7 +175,7 @@ it.each([
 ] as const)(
   "reclaims %s after a SQLite restart with accessible media (staged: %s)",
   async (channel, stage) => {
-    setProvider(channel);
+    provider = channel;
     await upsertSessionEntryCore(scope(), { sessionId, updatedAt: 1 });
     const original = await download("jpeg", stage);
     const quote = { kind: "image" } as const;
@@ -420,177 +507,4 @@ it("collects a reclaimed first photo and a second queued attachment in source or
   } finally {
     await settleUserTurnPendingInput(aggregate);
   }
-});
-
-it("projects recovered media after strict matching without repeating the accepted hook", async () => {
-  const original = await download();
-  const retained = {
-    url: "https://example.test/retained.png",
-    contentType: "image/png",
-    messageId: "retained-photo",
-  };
-  const layout = {
-    slots: [
-      { kind: "inline" as const, factIndex: 0 },
-      { kind: "offloaded" as const, factIndex: 1 },
-    ],
-  };
-  const visibleLayout = { slots: [{ kind: "offloaded" as const, factIndex: 0 }] };
-  const beforeMessageWrite = vi.fn(
-    (event: {
-      message: import("../../sessions/user-turn-input.types.js").PersistedUserTurnMessage;
-    }) => ({
-      ...event.message,
-      content:
-        typeof event.message.content === "string"
-          ? `${event.message.content} (approved)`
-          : event.message.content,
-    }),
-  );
-  const receipt = await failFirstAppend([original.fact, retained], undefined, true, undefined, {
-    beforeMessageWrite,
-    mediaImageLayout: layout,
-  });
-  await closeOpenClawAgentDatabasesAsync();
-  closeOpenClawAgentDatabasesForTest();
-  await original.remove();
-  const fresh = await download();
-  const recoverMedia = vi.fn(async () => ({
-    media: [fresh.fact, retained],
-    mediaImageLayout: layout,
-    omittedFactIndexes: [0],
-  }));
-  const retry = attempt("hidden-retry", [retained], undefined, true, "42", undefined, {
-    recoverMedia,
-    beforeMessageWrite,
-    mediaImageLayout: visibleLayout,
-  });
-  expect(await retry.stage()).toBe(true);
-  expect(storedRow()).toEqual({ ...receipt, run_id: "hidden-retry", state: "queued" });
-  expect(await retry.recorder.resolveMessage()).toMatchObject({
-    content: "what is in this photo? (approved)",
-  });
-  expect(await retry.recorder.resolveMessage()).toHaveProperty("__openclaw.media", [retained]);
-  expect(await retry.recorder.resolveMessage()).toHaveProperty(
-    "__openclaw.mediaImageLayout",
-    visibleLayout,
-  );
-  const failure = await failAppend(retry.recorder);
-  await settleUserTurnPendingInput(retry.recorder, undefined, failure);
-  const retried = attempt("hidden-retry-again", [retained], undefined, true, "42", undefined, {
-    recoverMedia,
-    beforeMessageWrite,
-    mediaImageLayout: visibleLayout,
-  });
-  expect(await retried.stage()).toBe(true);
-  await retried.recorder.persistApproved();
-  await settleUserTurnPendingInput(retried.recorder);
-  expect(beforeMessageWrite).toHaveBeenCalledOnce();
-  const messages = (await loadTranscriptEvents(scope())).filter(
-    (event) => isRecord(event) && event.type === "message",
-  );
-  expect(messages).toHaveLength(1);
-  expect(JSON.stringify(messages)).not.toContain("image/jpeg");
-  expect(JSON.stringify(messages)).toContain("(approved)");
-});
-
-it.each(["failed", "stopped", "legacy"] as const)(
-  "keeps withheld-media identity conflicts for %s receipts",
-  async (kind) => {
-    const original = await download();
-    const retained = {
-      url: "https://example.test/retained.png",
-      contentType: "image/png",
-      messageId: "retained-photo",
-    };
-    const layout = {
-      slots: [
-        { kind: "inline" as const, factIndex: 0 },
-        { kind: "offloaded" as const, factIndex: 1 },
-      ],
-    };
-    const visibleLayout = { slots: [{ kind: "offloaded" as const, factIndex: 0 }] };
-    const receipt = await failFirstAppend(
-      [original.fact, retained],
-      kind === "stopped" ? "user-stop" : undefined,
-      kind !== "legacy",
-      undefined,
-      { mediaImageLayout: layout },
-    );
-    const fresh = await download();
-    const changed = await download("different bytes");
-    const cases =
-      kind === "failed"
-        ? [
-            { name: "bytes", media: [changed.fact, retained], layout },
-            {
-              name: "metadata",
-              media: [{ ...fresh.fact, fileName: "another.jpg" }, retained],
-              layout,
-            },
-            {
-              name: "layout",
-              media: [fresh.fact, retained],
-              layout: {
-                slots: [
-                  { kind: "offloaded" as const, factIndex: 0 },
-                  { kind: "offloaded" as const, factIndex: 1 },
-                ],
-              },
-            },
-            {
-              name: "order",
-              media: [retained, fresh.fact],
-              layout: {
-                slots: [
-                  { kind: "inline" as const, factIndex: 1 },
-                  { kind: "offloaded" as const, factIndex: 0 },
-                ],
-              },
-              omitted: [1],
-            },
-            {
-              name: "caption",
-              media: [fresh.fact, retained],
-              layout,
-              text: "a different question",
-            },
-          ]
-        : [{ name: kind, media: [fresh.fact, retained], layout }];
-    for (const entry of cases) {
-      const recoverMedia = vi.fn(async () => ({
-        media: entry.media,
-        mediaImageLayout: entry.layout,
-        omittedFactIndexes: "omitted" in entry ? (entry.omitted ?? [0]) : [0],
-      }));
-      const retry = attempt(
-        `hidden-conflict-${entry.name}`,
-        [retained],
-        "text" in entry ? entry.text : undefined,
-        true,
-        "42",
-        undefined,
-        { recoverMedia, mediaImageLayout: visibleLayout },
-      );
-      await expect(retry.stage()).rejects.toThrow("conflicts");
-      expect(storedRow()).toEqual(receipt);
-      if (kind === "stopped") {
-        expect(recoverMedia).not.toHaveBeenCalled();
-      }
-    }
-  },
-);
-
-it("does not use withheld-media recovery to accept a consumed legacy input", async () => {
-  const original = await download();
-  const committed = attempt("committed", [original.fact]);
-  expect(await committed.stage()).toBe(true);
-  await committed.recorder.persistApproved();
-  await settleUserTurnPendingInput(committed.recorder);
-  const recoverMedia = vi.fn(async () => ({ media: [original.fact], omittedFactIndexes: [0] }));
-  const retry = attempt("consumed-hidden", [], undefined, true, "42", undefined, { recoverMedia });
-  await retry.stage();
-  await expect(retry.recorder.validateCommittedReplay?.()).rejects.toThrow("conflicts");
-  expect(recoverMedia).not.toHaveBeenCalled();
-  await settleUserTurnPendingInput(retry.recorder);
 });

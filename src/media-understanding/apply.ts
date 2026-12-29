@@ -18,7 +18,7 @@ import type { MsgContext } from "../auto-reply/templating.js";
 import { isTranscriptCommand, markTranscriptCommand } from "../auto-reply/transcript-command.js";
 import type { OpenClawConfig } from "../config/types.js";
 import { logVerbose, shouldLogVerbose } from "../globals.js";
-import { normalizeMediaFacts } from "../media/media-facts.js";
+import { isImageMediaFact, normalizeMediaFacts } from "../media/media-facts.js";
 import { resolveAttachmentKind } from "./attachments.normalize.js";
 import { selectAttachments } from "./attachments.select.js";
 import { DEFAULT_ECHO_TRANSCRIPT_FORMAT, sendTranscriptEcho } from "./echo-transcript.js";
@@ -312,7 +312,9 @@ export async function applyMediaUnderstanding(params: {
     });
     const contextBlocks = [...fileContext.blocks, ...mediaMarkers];
     if (outputs.length > 0 || contextBlocks.length > 0) {
-      ctx.MediaUnderstandingContextBlocks = contextBlocks;
+      if (ctx.media?.some((fact) => fact.source === "quote" && isImageMediaFact(fact))) {
+        ctx.MediaUnderstandingContextBlocks = contextBlocks;
+      }
       const enrich = (body?: string, blocks = contextBlocks) =>
         formatMediaUnderstandingBody({ body, outputs, contextBlocks: blocks });
       const agentBody = ctx.agentText ?? ctx.BodyForAgent ?? ctx.Body;

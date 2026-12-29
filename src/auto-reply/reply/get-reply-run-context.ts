@@ -24,6 +24,7 @@ import { measureDiagnosticsTimelineSpan } from "../../infra/diagnostics-timeline
 import { isFastTestRuntimeEnv } from "../../infra/env.js";
 import { matchesExecRequestTurn } from "../../infra/exec-request-context.js";
 import {
+  isImageMediaFact,
   normalizeMediaFacts,
   resolveMediaFactKind,
   type MediaFact,
@@ -755,14 +756,7 @@ export async function prepareReplyRunContext(params: RunPreparedReplyParams) {
     const readEditedBodies =
       ((lifecycle?.admission === "exclusive" && read) ||
         (pendingGroupHistory?.replyTarget &&
-          (sessionCtx.MediaUnderstanding?.some(
-            (output) => sessionCtx.media?.[output.attachmentIndex]?.source === "quote",
-          ) ||
-            sessionCtx.MediaUnderstandingContextBlocks?.some(
-              (block) =>
-                block.attachmentIndex !== undefined &&
-                sessionCtx.media?.[block.attachmentIndex]?.source === "quote",
-            )))) &&
+          sessionCtx.media?.some((fact) => fact.source === "quote" && isImageMediaFact(fact)))) &&
       inboundEventKind !== "room_event" &&
       !isBareSessionReset
         ? async (omittedMediaIndexes?: ReadonlySet<number>) => {
