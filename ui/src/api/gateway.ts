@@ -951,7 +951,7 @@ export class GatewayBrowserClient {
     }
     const now = this.#lastInboundActivityAt;
     if (elapsedMs(probe.started, now) <= probe.expiresAfterMs) {
-      now.lag = elapsedMs(probe.started, now) >= SLOW_RTT_MS;
+      now.lag = sent !== probe.started;
       this.#lastProbeRoundTripMs = elapsedMs(sent, now);
       this.#slow = this.#lastProbeRoundTripMs >= SLOW_RTT_MS;
       this.#awaitingReply.forEach((r) => r.window?.(r.chat ? "start" : "first"));
@@ -1122,7 +1122,7 @@ export class GatewayBrowserClient {
     const body = isRecord(params) ? params : undefined;
     const query = method === "sessions.messages.subscribe" && body?.initialHistory;
     const mode = !options?.background && !options?.signal && options?.initialHistoryResponseWindow;
-    let window: Deadline | undefined, timer: ReturnType<typeof setTimeout> | undefined;
+    let arm: Deadline | undefined, timer: ReturnType<typeof setTimeout> | undefined;
     const requestOptions: GatewayProtocolRequestOptions = {
       ...options,
       timeoutMs: presenceReport
@@ -1155,7 +1155,7 @@ export class GatewayBrowserClient {
           void (this.#inboundSilenceProbe?.idle && this.#clearInboundSilenceProbe());
           const probe = this.#inboundSilenceProbe;
           if (this.#replyParts && chat) {
-            const kind = window || page || !this.hello ? "read" : body?.sessionKey ? "send" : null;
+            const kind = arm || page || !this.hello ? "read" : body?.sessionKey ? "send" : null;
             const granted = (this.#slow || kind) && (first === true ? now : first);
             const last = this.#lastInboundActivityAt;
             const grant = this.#chatGrant(probe?.recovery ? "live" : undefined);
@@ -1166,8 +1166,8 @@ export class GatewayBrowserClient {
               probe.expiresAfterMs = granted ? cap : Math.min(probe.expiresAfterMs, cap);
             }
             const at = (this.#silentSendAt.chatSent ??= held || { ...(granted || now) });
-            Object.assign(now, { chat: granted ? at : undefined, kind, window });
-            window?.("start");
+            Object.assign(now, { chat: granted ? at : undefined, kind, window: arm });
+            arm?.("start");
           } else if (typeof probe?.recovery === "number") {
             Object.assign(probe, { expiresAfterMs: probe.recovery, recovery: "reading" });
           }
@@ -1182,20 +1182,20 @@ export class GatewayBrowserClient {
     if (this.#replyParts && mode === true && timeoutMs === DEFAULT_TIMEOUT_MS && isRecord(query)) {
       const stop = new AbortController();
       Object.assign(requestOptions, { timeoutMs: 4 * FIRST_REPLY_TIMEOUT_MS, signal: stop.signal });
-      let start: WatchTime | undefined, progress: WatchTime | undefined;
-      const expire = () => stop.abort(new RpcTimeout({ method, timeoutMs, requestSent: true }));
+      let start: WatchTime | undefined, progress: WatchTime | undefined, slow: boolean | undefined;
+      const fail = () => stop.abort(new RpcTimeout({ method, timeoutMs, requestSent: true }));
       const hold = () => this.#slow || this.#inboundSilenceProbe || this.#lastInboundActivityAt.lag;
-      window = (phase) => {
+      arm = (phase) => {
         clearTimeout(timer);
         stop.signal.throwIfAborted();
         if (phase && this.#connectionHello) {
           const left = DEFAULT_TIMEOUT_MS - elapsedMs((start ??= watchTime()));
           const live = phase === "part" && elapsedMs((progress ??= this.#lastPart)) >= SLOW_RTT_MS;
-          const late = phase !== "start" && left < -5_000 && elapsedMs(this.#lastPart) < 5_000;
-          if (!late && this.#lastProbeRoundTripMs < SLOW_RTT_MS && (left > 0 || !live)) {
-            const ms = left > 0 ? left : left + UNANSWERED_REQUEST_SILENCE_MS;
-            const probe = left > 0 && (phase === "start" || this.#slow);
-            timer = setTimeout(() => (probe && hold() ? window?.("start") : expire()), ms);
+          slow ||= phase !== "start" && this.#lastProbeRoundTripMs >= SLOW_RTT_MS;
+          if (this.#lastProbeRoundTripMs < SLOW_RTT_MS && (left > 0 || !live)) {
+            const ms = Math.max(0, left, slow ? 5_000 - elapsedMs(this.#lastPart) : 0);
+            const ask = left > 0 && (phase === "start" || this.#slow);
+            timer = setTimeout(() => (ask && hold() ? arm?.("start") : fail()), ms || left + 5_000);
           }
         }
       };
@@ -1217,7 +1217,7 @@ export class GatewayBrowserClient {
       this.#unrepeatable.add(request);
       void request.then(settle, settle);
     }
-    return trackForegroundActivity(window ? request.finally(window) : request);
+    return trackForegroundActivity(arm ? request.finally(arm) : request);
   }
 
   async requestScopeUpgrade(options: { onPending?: (requestId: string) => void } = {}) {
