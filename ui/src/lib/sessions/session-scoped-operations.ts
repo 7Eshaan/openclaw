@@ -239,7 +239,13 @@ export function createSessionScopedOperations(host: SessionScopedOperationsHost)
       const drop = (run: () => Promise<void>, retry = true): Promise<void> =>
         run().catch(async (error: unknown) => {
           const busy = error instanceof GatewayError && error.code === "UNAVAILABLE";
-          if (!busy || !error.retryable || (!retry && available(host.gateway.snapshot))) {
+          if (!busy || !error.retryable) {
+            throw error;
+          }
+          if (!retry && available(host.gateway.snapshot)) {
+            if (isCurrent()) {
+              retainFailedCleanup(run);
+            }
             throw error;
           }
           await sleepWithAbort(error.retryAfterMs ?? 300);

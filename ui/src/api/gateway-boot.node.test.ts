@@ -2,6 +2,11 @@
 import { PROTOCOL_VERSION } from "@openclaw/gateway-client/browser";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
+  createGatewayHarness,
+  createTestSessionCapability,
+} from "../lib/sessions/session-capability.test-support.ts";
+import { preloadSessionMessageSubscriptions } from "../lib/sessions/session-scoped-operations.ts";
+import {
   gatewayErrorFrame,
   gatewaySuccessFrame,
 } from "../test-helpers/gateway-frames.test-support.ts";
@@ -76,8 +81,15 @@ it("hands off one connection, initial history, and ordered events without loss o
   await vi.advanceTimersByTimeAsync(0);
   expect(delivery).toEqual(["hello"]);
   socket.emitMessage({ type: "event", event: "boot-proof", payload: 3, seq: 3 });
-  const acquired = await takeEarlyGatewaySubscription(boot.client, key, { initialHistory });
-  expect(acquired?.initialHistory).toEqual({ ok: true, payload: { messages: ["snapshot"] } });
+  await preloadSessionMessageSubscriptions();
+  const { gateway } = createGatewayHarness(boot.client);
+  const sessions = createTestSessionCapability(gateway);
+  const [acquired, peer] = await Promise.all([
+    sessions.subscribeMessages(key, { initialHistory }),
+    sessions.subscribeMessages(key, { initialHistory }),
+  ]);
+  expect(peer.key).toBe(key);
+  expect(acquired.initialHistory).toEqual({ ok: true, payload: { messages: ["snapshot"] } });
   await vi.advanceTimersByTimeAsync(0);
   socket.emitMessage({ type: "event", event: "boot-proof", payload: 4, seq: 4 });
   expect(delivery).toEqual(["hello", 1, 2, 3, 4]);
@@ -89,6 +101,51 @@ it("hands off one connection, initial history, and ordered events without loss o
   ).toHaveLength(1);
   expect(takeEarlyGatewaySubscription(boot.client, key, { initialHistory })).toBeUndefined();
 });
+
+it.each([false, true])(
+  "retains an abandoned adopted reader after two busy releases (peer: %s)",
+  async (reopen) => {
+    const connection = await handshake();
+    const { socket } = connection;
+    const initial = await acceptHello(connection);
+    expect(boot.adopt(options)).toBe(boot.client);
+    await preloadSessionMessageSubscriptions();
+    const { gateway } = createGatewayHarness(boot.client);
+    const sessions = createTestSessionCapability(gateway);
+    const view = new AbortController();
+    const failed = expect(
+      sessions.subscribeMessages(key, { initialHistory, signal: view.signal }),
+    ).rejects.toMatchObject({ code: "UNAVAILABLE" });
+    view.abort();
+    socket.emitMessage(gatewaySuccessFrame(initial.id, { key }));
+    await vi.advanceTimersByTimeAsync(0);
+    const releases = () =>
+      socket.sent
+        .map((raw) => JSON.parse(raw))
+        .filter((frame) => frame.method === "sessions.messages.unsubscribe");
+    const params = { key, subscriptionId: initial.params.subscriptionId };
+    const busy = { code: "UNAVAILABLE", message: "busy", retryable: true, retryAfterMs: 20 };
+    expect(releases()).toMatchObject([{ params }]);
+    socket.emitMessage(gatewayErrorFrame(releases()[0].id, busy));
+    await vi.advanceTimersByTimeAsync(20);
+    expect(releases()).toMatchObject([{ params }, { params }]);
+    socket.emitMessage(gatewayErrorFrame(releases()[1].id, busy));
+    await failed;
+    const peer = reopen ? createTestSessionCapability(gateway) : undefined;
+    await peer?.subscribeMessages(key);
+    sessions.dispose();
+    if (peer) {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(releases()).toHaveLength(2);
+      peer.dispose();
+    }
+    await vi.advanceTimersByTimeAsync(0);
+    expect(releases()).toMatchObject([{ params }, { params }, { params }]);
+    socket.emitMessage(gatewaySuccessFrame(releases()[2].id, {}));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(socket.lastClose).toBeNull();
+  },
+);
 
 it("releases the early buffer without restarting an adopted handshake", async () => {
   const { socket, connect } = await handshake();

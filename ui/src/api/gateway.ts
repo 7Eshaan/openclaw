@@ -266,7 +266,7 @@ export class GatewayBrowserClient {
             this.#lastInboundActivityAt = this.#silentSendAt = watchTime();
             this.#lastPart = this.#lastInboundActivityAt;
             const read = this.#awaitingReply.get(parts.receivingId()!);
-            read?.window?.(read.chat ? "first" : "part");
+            read?.window?.("part");
             delete read?.chat;
             this.#clearInboundSilenceProbe();
           } else if (frame !== undefined) {
@@ -843,7 +843,7 @@ export class GatewayBrowserClient {
         wake &&
         (!oldestRequest ||
           slept ||
-          (!rpc && elapsedMs(oldestRequest, now) < INBOUND_SILENCE_CHECK_INTERVAL_MS))
+          elapsedMs(oldestRequest, now) < INBOUND_SILENCE_CHECK_INTERVAL_MS)
       ) {
         void this.#replaceSilentSocket(probe);
       }
@@ -1210,7 +1210,7 @@ export class GatewayBrowserClient {
               phase === "part" &&
               elapsedMs((progress ??= this.#lastPart)) >= SLOW_RTT_MS;
             const ask = left > 0 && (waiting || this.#slow);
-            const ms = left > 0 ? left : 5_000 + (live ? 0 : left);
+            const ms = live ? Math.max(left, 5_000) : left > 0 ? left : 5_000 + left;
             timer = setTimeout(() => (ask && hold() ? arm?.("start") : fail()), ms);
           }
         }

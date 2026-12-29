@@ -3,6 +3,7 @@ import type {
   GatewaySessionMessageSubscriptionOptions,
 } from "@openclaw/gateway-client/browser";
 import { canSubscribeSessionApprovals } from "../app/session-approval-access.ts";
+import { listen } from "../lib/reactive/listener.ts";
 import { areUiSessionKeysEquivalent } from "../lib/sessions/session-key.ts";
 import {
   GatewayBrowserClient,
@@ -26,7 +27,7 @@ export class EarlyGateway {
   private bytes = 0;
   private active = true;
   private draining = false;
-  private subscription: Promise<GatewaySessionMessageSubscription> | undefined;
+  private subscription?: Promise<GatewaySessionMessageSubscription> | null;
   private subscriptionRuntime:
     | typeof import("../lib/sessions/session-message-subscriptions.runtime.ts")
     | undefined;
@@ -110,7 +111,7 @@ export class EarlyGateway {
   }
 
   startHistory(history = this.history): void {
-    if (!history || !this.active || this.draining || this.subscription) {
+    if (!history || !this.active || this.draining || this.subscription !== undefined) {
       return;
     }
     this.history = history;
@@ -195,7 +196,7 @@ export class EarlyGateway {
 
   async takeSubscription(key: string, options: SubscriptionOptions, ...[owns, drop]: ClaimScope) {
     void (!this.subscription && owns?.() && location.href !== this.location && this.drain());
-    if (!this.active || this.draining) {
+    if (!this.active || this.draining || this.subscription === null) {
       return null;
     }
     if (globalThis.location?.href !== this.location) {
@@ -207,17 +208,21 @@ export class EarlyGateway {
     }
     const live = () => (owns ? owns() && !options.signal?.aborted : this.active);
     const pending = this.subscription;
-    this.subscription = undefined;
+    this.subscription = null;
     if (!pending) {
       this.drain();
       return null;
     }
     const historyMatches = JSON.stringify(options.initialHistory) === JSON.stringify(this.history);
-    const drain = () => this.drain();
-    if (this.owner && owns && historyMatches && live()) {
+    let stopAbort: (() => void) | undefined;
+    if (this.owner && owns?.() && historyMatches) {
       this.drop = drop ?? this.drop;
       clearTimeout(this.timeout);
-      options.signal?.addEventListener("abort", drain, { once: true });
+      if (options.signal?.aborted) {
+        this.drain();
+      } else if (options.signal) {
+        stopAbort = listen(options.signal, "abort", () => this.drain(), { once: true });
+      }
     }
     const release: GatewaySessionMessageSubscription[] = [];
     try {
@@ -250,7 +255,7 @@ export class EarlyGateway {
       }
       return subscription;
     } finally {
-      options.signal?.removeEventListener("abort", drain);
+      stopAbort?.();
       this.drain();
       const free = this.subscriptionRuntime?.releaseGatewaySessionMessageSubscription;
       await this.drop(() => release.reduce((p, s) => p.then(() => free?.(s)), Promise.resolve()));

@@ -201,14 +201,15 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     client.stop();
   });
 
-  it.each(["before sleep", "on return", "during wake", "on switch"])(
+  it.each(["before sleep", "on return", "during wake", "on switch", "on short return"])(
     "recovers a silent chat opened %s",
     async (when) => {
       const client = createClient(webchat);
       const ws = await openChat(client, 30, 100);
       const open = (key: string) => coordinator(client).acquire(key, openingHistory).catch(asError);
       const first = when === "on switch" && open("agent:main:first");
-      const sleep = () => vi.setSystemTime(Date.now() + 20_000);
+      const sleep = () =>
+        vi.setSystemTime(Date.now() + (when === "on short return" ? 4_000 : 20_000));
       if (when !== "before sleep") {
         sleep();
       }
@@ -241,12 +242,13 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     },
   );
 
-  it.each(["confirmation", "refocus", "quiet gap", "fast stall"])(
+  it.each(["confirmation", "refocus", "quiet gap", "fast stall", "continuous parts"])(
     "bounds multipart history after %s",
     async (mode) => {
       const client = createClient(webchat);
       const stall = mode === "fast stall";
-      const ws = await openChat(client, 30, stall ? 100 : 8_000);
+      const continuous = mode === "continuous parts";
+      const ws = await openChat(client, 30, continuous ? 0 : stall ? 100 : 8_000);
       const before = probes(ws).length;
       const start = Date.now();
       const until = (ms: number) => vi.advanceTimersByTimeAsync(start + ms - Date.now());
@@ -260,12 +262,21 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
       expect(method).toBe(subscribeMethod);
       const reply = {
         key: "main",
-        initialHistory: { ok: true, payload: { messages: ["x".repeat(stall ? 26_000 : 9_000)] } },
+        initialHistory: {
+          ok: true,
+          payload: { messages: ["x".repeat(stall || continuous ? 26_000 : 9_000)] },
+        },
       };
       const text = JSON.stringify(gatewaySuccessFrame(id, reply));
       const part = (offset: number) =>
         ws.emitMessage([cap, id, offset, text.length, text.slice(offset, offset + 8192)]);
-      if (stall) {
+      if (continuous) {
+        for (const [i, at] of [23_000, 25_500, 28_000, 30_500].entries()) {
+          await until(at);
+          part(i * 8192);
+        }
+        expect(await opening).toMatchObject(reply);
+      } else if (stall) {
         for (const [i, at] of [32_000, 32_100, 34_200].entries()) {
           await until(at);
           part(i * 8192);
