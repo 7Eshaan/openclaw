@@ -17,6 +17,7 @@ import type {
 } from "./session-types.ts";
 
 type Params = SessionsDescribeParams;
+type RequestTiming = { timeoutMs?: number; background?: true };
 type Result = {
   session?: GatewaySessionRow | null;
   participantMessageCounts?: Record<string, number>;
@@ -88,11 +89,12 @@ export function createSessionDescribeReads(host: {
   };
   const describe = async (
     params: Params,
-    options: { refresh?: boolean; timeoutMs?: number; client?: SessionRequestClient } = {},
+    options: RequestTiming & { refresh?: boolean; client?: SessionRequestClient } = {},
   ): Promise<Result> => {
     const scope = host.connection.capture();
-    const requestOptions: [] | [{ timeoutMs: number }] =
-      options.timeoutMs === undefined ? [] : [{ timeoutMs: options.timeoutMs }];
+    const { timeoutMs, background } = options;
+    const requestOptions: [] | [RequestTiming] =
+      timeoutMs === undefined && !background ? [] : [{ timeoutMs, background }];
     if (!scope || (options.client && options.client !== scope.client)) {
       if (options.refresh && options.client) {
         return options.client.request<Result>("sessions.describe", params, ...requestOptions);
@@ -107,7 +109,8 @@ export function createSessionDescribeReads(host: {
         : params.agentId,
       params.includeDerivedTitles,
       params.includeLastMessage,
-      options.timeoutMs,
+      timeoutMs,
+      background,
     ]);
     const read = reads.get(key);
     if (read && current(read) && !options.refresh && (!read.result || host.canReuse())) {

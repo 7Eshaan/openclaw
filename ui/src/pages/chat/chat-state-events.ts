@@ -18,6 +18,7 @@ import {
   getAcceptedChatHistorySession,
   getChatHistoryLoadState,
   invalidateChatInputHistory,
+  isFirstDirectSend,
 } from "./chat-history-state.ts";
 import { projectedPrompts, receivedTails, submittedChatLeaves } from "./chat-history-stream.ts";
 import { loadChatHistory } from "./chat-history.ts";
@@ -149,9 +150,6 @@ function reconcileProjectedInput(
   previous?: ReturnType<typeof readSessionMessageIdentity>,
 ): boolean {
   const [item, other] = state.chatQueue;
-  const first = !state.chatRunId && item?.sendState === "sending" && item.sendAttempts === 1;
-  const queued = item?.queueMode || item?.displayTargetRunId || item?.waitingForInjection;
-  const special = item?.offlineTarget || item?.intent || item?.localCommandName;
   const runId = state.chatRunId ?? (state.chatSending && !other && item?.sendRunId);
   if (
     !runId ||
@@ -160,8 +158,7 @@ function reconcileProjectedInput(
     event.activeRunIds[0] !== runId ||
     (event.runId && event.runId !== runId) ||
     (event.clientRunId && event.clientRunId !== runId) ||
-    state.pendingSessionMessageReloadSessionKey !== event.key ||
-    (item && !(first && !queued && !special && item.sessionId === event.sessionId))
+    (item && (state.chatRunId || !isFirstDirectSend(item) || item.sessionId !== event.sessionId))
   ) {
     return false;
   }
@@ -180,20 +177,41 @@ function reconcileProjectedInput(
     pending.error ||
     pending.page.total ||
     pending.queuedCount ||
-    pending.before !== undefined ||
-    readChatInputRunIds(state).some((id) => id !== item?.sendRunId)
+    pending.before !== undefined
   ) {
     return false;
   }
   const tail = state.chatMessages.at(-1);
   const input = readSessionMessageIdentity(tail);
+  const ack = load.acknowledgedPrompt;
+  const different = incoming && ack?.runId === runId && ack.messageSeq !== incoming.sequence;
+  const local = incoming ? previous : input;
+  const key = runId + ":user";
+  const isOwnInput = (m: typeof local): m is NonNullable<typeof local> =>
+    m?.role === "user" && m.runId === runId && m.idempotencyKey === key && !m.isImported;
+  const sent = !item && ack?.runId === runId && ack.leaf === accepted.activeLeafEntryId;
+  const acknowledged = sent && isOwnInput(local) && !local.id && !local.sequence;
+  const starting = acknowledged && !incoming;
+  const expectedInput = starting ? runId : item?.sendRunId;
+  if (different || readChatInputRunIds(state).some((id) => id !== expectedInput)) {
+    return false;
+  }
+  const submitted =
+    acknowledged || (item && submittedChatLeaves.get(item)?.(accepted.activeLeafEntryId));
+  const saved = submitted ? readSessionMessageIdentity(receivedTails.get(accepted)) : null;
+  const prior = acknowledged ? readSessionMessageIdentity(state.chatMessages.at(-2)) : previous;
+  const same = saved?.id && !saved.isImported && saved.sequence === prior?.sequence;
+  const anchor = same && sameTranscriptIdentity(saved, prior);
+  const next = starting && prior?.sequence === ack.messageSeq - 1 && !prior.isImported;
+  if (next && state.chatDisplayedLeafEntryId === ack.leaf && (prior.id === ack.leaf || anchor)) {
+    state.pendingSessionMessageReloadSessionKey = event.key;
+    return true;
+  }
   if (
-    input?.role !== "user" ||
+    state.pendingSessionMessageReloadSessionKey !== event.key ||
+    !isOwnInput(input) ||
     !input.id ||
     !input.sequence ||
-    input.isImported ||
-    input.runId !== runId ||
-    input.idempotencyKey !== runId + ":user" ||
     persistedSteerTargetRunId(tail) ||
     (incoming &&
       (incoming.id !== input.id ||
@@ -207,14 +225,11 @@ function reconcileProjectedInput(
   if (state.chatDisplayedLeafEntryId === input.id) {
     return true;
   }
-  const submitted = item && submittedChatLeaves.get(item)?.(accepted.activeLeafEntryId);
-  const saved = submitted ? readSessionMessageIdentity(receivedTails.get(accepted)) : null;
-  const adjacent = saved?.sequence === input.sequence - 1 && previous?.sequence === saved.sequence;
-  const anchor = adjacent && !saved.isImported && sameTranscriptIdentity(saved, previous);
+  const adjacent = anchor && saved.sequence === input.sequence - 1;
   return Boolean(
     incoming &&
     accepted.activeLeafEntryId === state.chatDisplayedLeafEntryId &&
-    advanceProjectedInputLeaf(state, input.id, undefined, anchor ? saved.id : undefined),
+    advanceProjectedInputLeaf(state, input.id, undefined, adjacent ? saved.id : undefined),
   );
 }
 
@@ -285,7 +300,7 @@ function handleSessionMessageEvent(
     const runId = event.clientRunId ?? event.runId ?? runIdBeforeApply;
     state.pendingSessionMessageReloadSessionKey = event.key;
     if (event.hasActiveRun === true) {
-      if (message?.role === "user" && !reconcileProjectedInput(state, event, message)) {
+      if (message?.role === "user" && !reconcileProjectedInput(state, event, message, previous)) {
         refreshChatEventHistory(state, presentation(), true);
       }
       return true;

@@ -1,4 +1,5 @@
 import { GatewayProtocolRequestTimeoutError } from "@openclaw/gateway-client/browser";
+import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
 import type { ChatAppContextAttachment } from "../../../../packages/gateway-protocol/src/chat-app-context.js";
 import type { ChatWorkContext } from "../../../../packages/gateway-protocol/src/chat-work-context.js";
 import type {
@@ -21,6 +22,7 @@ import { assertUploadsEnabled } from "../../lib/uploads.ts";
 import { buildChatApiAttachments } from "./attachment-api.ts";
 import {
   getChatHistoryLoadState,
+  isFirstDirectSend,
   isInitialChatHistoryUnavailable,
   reviewedChatRetryMatches,
 } from "./chat-history-state.ts";
@@ -118,6 +120,7 @@ export async function requestChatSend(
   let sent = head && head.sendRunId === params.runId && head.sessionId === sessionId && head;
   let expectedLeafEntryId = params.expectedLeafEntryId;
   let payload: unknown;
+  let ack: ChatSendAck | undefined;
   const client = state.client!;
   try {
     if (!params.settingsPrepared && row) {
@@ -181,6 +184,8 @@ export async function requestChatSend(
     if (sent) {
       submittedChatLeaves.set(sent, (leaf) => Boolean(leaf) && leaf === expectedLeafEntryId);
     }
+    const history =
+      sent && isFirstDirectSend(sent) && !state.chatRunId && getChatHistoryLoadState(state);
     payload = await client.request(
       "chat.send",
       {
@@ -221,12 +226,21 @@ export async function requestChatSend(
         retainSentResultOnAbort: true,
       },
     );
+    ack = normalizeChatSendAck(payload, params.runId);
+    const raw = asOptionalRecord(payload);
+    const leaf = expectedLeafEntryId;
+    const { runId, messageSeq } = ack;
+    const selected = history && history.phase === "committed" && history.sessionId === sessionId;
+    const current = selected && leaf && leaf === history.sessionInfo?.activeLeafEntryId;
+    if (current && raw?.status === "started" && raw.runId === params.runId && messageSeq) {
+      history.acknowledgedPrompt = { runId, messageSeq, leaf };
+    }
   } catch (err) {
     sent = err instanceof GatewayProtocolRequestTimeoutError && err.requestSent && sent;
     throw err;
   } finally {
     const hit = sent && projectedPrompts.get(sent);
-    if (hit && !["error", "timeout"].includes(normalizeChatSendAck(payload, params.runId).status)) {
+    if (hit && ack?.status !== "error" && ack?.status !== "timeout") {
       owner.savedInputs.set(hit.item.id, hit);
     }
     expectedLeafEntryId = undefined;
@@ -235,7 +249,7 @@ export async function requestChatSend(
   if (controlUiReconnectResume) {
     state.reconnectResumeSessionId = null;
   }
-  return normalizeChatSendAck(payload, params.runId);
+  return ack;
 }
 
 // Stored scopes aggregate blockers only; live metadata repair keeps its exact row owner.

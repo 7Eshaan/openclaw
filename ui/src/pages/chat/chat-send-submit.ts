@@ -71,6 +71,7 @@ import {
   reconnectSafeQueuedSendState,
   waitForPendingChatSettings,
 } from "./chat-send-eligibility.ts";
+import { captureInterruptTarget } from "./chat-send-queue-state.ts";
 import { resolveDisplayedLeafEntryId } from "./chat-send-request.ts";
 import {
   acceptsChatAmbientContext,
@@ -652,7 +653,7 @@ async function submitChat(
     let pendingSettings = getPendingChatPickerPatch(host, submittedSessionKey);
     const awaitingInitialHistory = isInitialChatHistoryUnavailable(host);
     const applyRunPolicy = hasDirectSessionRun(host) || awaitingInitialHistory;
-    const refreshTarget =
+    let refreshTarget =
       !connectionBound && !recoveryRunId && !applyRunPolicy
         ? getChatRefreshSendTarget(host)
         : undefined;
@@ -670,6 +671,9 @@ async function submitChat(
       !host.settings?.chatFollowUpMode &&
       !inlineEdit;
     const activeRunQueueMode = allowActiveRunSend && !inheritedSteer ? followUpMode : undefined;
+    if (activeRunQueueMode === "interrupt") {
+      refreshTarget = captureInterruptTarget(host);
+    }
     const queuedText = trimHumanMentions(quotedMessage, effectiveMentions);
     if (!queuedText.text && !attachments) {
       return false;

@@ -1324,6 +1324,7 @@
   "src/shared/provider-run-failure-shape.ts",
   "src/shared/question-composer-replacement.ts",
   "src/shared/run-failure-notice.ts",
+  "src/shared/session-branch-switch.ts",
   "src/shared/skill-workshop-change-notice.ts",
   "src/shared/subagent-completion.ts",
   "src/shared/template-install-notice.ts",

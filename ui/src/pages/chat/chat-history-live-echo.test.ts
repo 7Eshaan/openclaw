@@ -2,9 +2,11 @@
 
 import { GatewayProtocolRequestTimeoutError as Timeout } from "@openclaw/gateway-client/browser";
 import { expect, it, vi } from "vitest";
+import { GatewayRequestError } from "../../api/gateway-connect-errors.ts";
 import { listStoredChatOutboxes } from "../../lib/chat/outbox-store-projection.ts";
 import { sessionsResult } from "../../lib/sessions/session-capability.test-support.ts";
 import { useFakeClock } from "../../test-helpers/fake-clock.ts";
+import { switchChatHistoryBranch } from "./chat-history-actions.ts";
 import { getChatHistoryLoadState } from "./chat-history-state.ts";
 import { loadChatHistory } from "./chat-history.ts";
 import { requestCalls } from "./chat-host.test-support.ts";
@@ -17,9 +19,10 @@ import {
 import { applyChatPendingInputs } from "./chat-pending-inputs.ts";
 import { holdProviderReviewQueuedInputs } from "./chat-provider-review.ts";
 import { updateQueuedMessage } from "./chat-queue.ts";
-import { retryQueuedChatMessage } from "./chat-send-actions.ts";
+import { flushChatQueueForEvent, retryQueuedChatMessage } from "./chat-send-actions.ts";
 import { handleSendChat } from "./chat-send-submit.ts";
 import { chatQueueCleanupError as cleanupError } from "./chat-send-support.ts";
+import { patchChatSessionSettings } from "./chat-settings-patches.ts";
 import { handlePageGatewayEvent } from "./chat-state-events.test-support.ts";
 import { useChatSendBrowserFixture } from "./outbox-browser.test-support.ts";
 import { setChatHistoryCursor } from "./session-message-cache.ts";
@@ -69,13 +72,14 @@ async function live(selectedKey = sessionKey, branch?: { activeLeafEntryId: stri
   host.chatRunId = runId;
   host.chatStream = "";
   host.request.mockClear();
-  host.request.mockResolvedValue({
+  const savedHistory = {
     sessionId,
     messages: [seed, user],
     sessionInfo: { ...sessionInfo, ...active, activeLeafEntryId: "input" },
     deltaCursor: "through-input",
     pendingInputs,
-  });
+  };
+  host.request.mockResolvedValue(savedHistory);
   const deliver = (message: unknown = user, fields: Record<string, unknown> = {}) =>
     handlePageGatewayEvent(host, {
       type: "event",
@@ -95,8 +99,167 @@ async function live(selectedKey = sessionKey, branch?: { activeLeafEntryId: stri
     }
   };
   const reads = () => requestCalls(host.request, "chat.history");
-  return { host, deliver, change, settle, reads };
+  return { host, deliver, change, settle, reads, savedHistory };
 }
+
+async function acknowledged(ack: Record<string, unknown> = {}) {
+  const chat = await live(sessionKey, { activeLeafEntryId: "prior" });
+  const { host } = chat;
+  vi.stubGlobal("crypto", { randomUUID: vi.fn(() => "next").mockReturnValueOnce(runId) });
+  host.request.mockResolvedValueOnce({ runId, status: "started", messageSeq: 2, ...ack });
+  await handleSendChat(Object.assign(host, { chatRunId: null, chatStream: null }), user.content);
+  expect(host.chatRunId).toBe(runId);
+  return chat;
+}
+
+type Chat = Awaited<ReturnType<typeof live>>;
+const reconnect = ({ host }: Chat) => host.connectionEpoch++;
+const move = ({ host }: Chat) => Object.assign(host, { chatDisplayedLeafEntryId: "elsewhere" });
+const settlement = "agent.input.settled";
+const settleOther = ({ change }: Chat) => change(settlement, { runId: "x", clientRunId: "x" });
+
+it.each([
+  { name: "wrong sequence", ack: { messageSeq: 4 } },
+  { name: "no sequence", ack: { messageSeq: undefined } },
+  { name: "missing run ID", ack: { runId: undefined } },
+  { name: "other run", event: { activeRunIds: ["other"] } },
+  { name: "other session", event: { sessionId: "other" } },
+  { name: "new epoch", before: reconnect },
+  { name: "changed leaf", before: move },
+  { name: "pending input", before: ({ host }: Chat) => applyChatPendingInputs(host, page) },
+])("refreshes history when a start after acknowledgment has $name", async (scenario) => {
+  const chat = await acknowledged(scenario.ack);
+  scenario.before?.(chat);
+  chat.change("agent.run.started", scenario.event);
+  await chat.settle();
+  expect(chat.reads()).toHaveLength(1);
+});
+
+const siblingRow = { ...user, __openclaw: { id: "sibling", seq: 2 } };
+const descendant = { id: "descendant", seq: 3 };
+const unproven = [seed, user, { ...seed, __openclaw: descendant }];
+const child = [seed, user, { ...seed, __openclaw: { ...descendant, runId } }];
+const resultRow = { role: "toolResult", toolName: "read", toolCallId: "call", content: "Done" };
+const tool = [seed, user, { ...resultRow, __openclaw: { ...descendant, runId } }];
+const concurrent = { concurrent: true, before: settleOther, reads: 2, send: "input" };
+const replace = ({ host }: Chat) => Object.assign(host, { chatRunId: "replacement" });
+const remote = ({ change }: Chat) => change("branch-switch");
+const reject = (message: string) => new GatewayRequestError({ code: "UNAVAILABLE", message });
+const busy = reject("Branch switch is unavailable while the agent is working.");
+const lost = new Timeout({ method: "sessions.branches.switch", requestSent: true, timeoutMs: 1 });
+it.each([
+  { name: "confirmed prompt", reads: 1, send: "input" },
+  { name: "sibling branch", reads: 1, rows: [seed, siblingRow] },
+  { name: "unproven descendant", reads: 1, rows: unproven },
+  { name: "same-run descendant", reads: 1, rows: child, send: "descendant" },
+  { name: "same-run tool result", reads: 1, rows: tool, send: "descendant" },
+  { name: "branch switch", reads: 2, target: "selected" },
+  { name: "refused switch", failure: busy, reads: 1, send: "input" },
+  { name: "already switching", reads: 1, send: "input" },
+  { name: "refusal after remote switch", failure: busy, reads: 2, before: remote, rows: child },
+  { name: "uncertain switch", failure: reject("Storage unavailable"), reads: 1 },
+  { name: "switch timeout", failure: lost, reads: 1 },
+  { name: "completed branch switch", reads: 2, target: "descendant", rows: child },
+  { name: "remote branch switch", reads: 2, rows: child, before: remote },
+  { name: "replacement run", reads: 1, ids: ["replacement"], before: replace },
+  { name: "reported replacement run", reads: 1, ids: ["replacement"] },
+  { name: "empty active IDs", reads: 1, ids: [] },
+  { name: "multiple active IDs", reads: 1, ids: [runId, "other"] },
+  { name: "failed refresh", reads: 1 },
+  { name: "prior failed refresh", reads: 2, send: "input" },
+  { name: "unrelated invalidation", reads: 2, send: "input", before: settleOther },
+  { name: "connection changed", reads: 1, before: reconnect },
+  { name: "concurrent settlement: complete run IDs", ...concurrent },
+  { name: "concurrent settlement: missing run IDs", ...concurrent, ids: undefined },
+  { name: "settings: unchanged", settings: [], reads: 1, send: "input" },
+  { name: "settings: unrelated refresh", settings: [settlement], reads: 2, send: "input" },
+  { name: "settings: branch switch", settings: ["branch-switch"], reads: 2 },
+])("checks an interrupt before its saved echo: $name", async (scenario) => {
+  const chat = await acknowledged();
+  const { host, change, settle, reads, savedHistory } = chat;
+  const { name, target, settings, send, rows = savedHistory.messages } = scenario;
+  const unavailable = new Error("History unavailable");
+  const history = Promise.withResolvers<unknown>();
+  const branch = Promise.withResolvers<object>();
+  const started = Promise.resolve({ runId: "next", status: "started" });
+  const commands: Record<string, Promise<unknown>> = {
+    "chat.history": history.promise,
+    "sessions.branches.switch": branch.promise,
+  };
+  host.request.mockImplementation((method) => commands[method] ?? started);
+  change("agent.run.started");
+  if (!("concurrent" in scenario) && !settings) {
+    expect(reads()).toHaveLength(0);
+    await settle();
+    expect(reads()).toHaveLength(0);
+  }
+  if (name === "prior failed refresh") {
+    host.request.mockRejectedValueOnce(unavailable);
+    await loadChatHistory(host, { deferBranches: true });
+    expect(getChatHistoryLoadState(host).phase).toBe("failed");
+  }
+  const pending = name === "already switching" && switchChatHistoryBranch(host, "selected");
+  const sending = handleSendChat(host, "Change trains", { followUpMode: "interrupt" });
+  await vi.dynamicImportSettled();
+  if (pending) {
+    expect(requestCalls(host.request, "chat.send")).toHaveLength(1);
+    branch.reject(busy);
+    expect(await pending).toBe(false);
+    await vi.dynamicImportSettled();
+  }
+  expect(reads()).toHaveLength(name === "prior failed refresh" ? 2 : 1);
+  expect(requestCalls(host.request, "chat.send")).toHaveLength(1);
+  scenario.before?.(chat);
+  if (scenario.failure) {
+    host.request.mockRejectedValueOnce(scenario.failure);
+    expect(await switchChatHistoryBranch(host, "selected")).toBe(false);
+    expect(requestCalls(host.request, "sessions.branches.switch")).toHaveLength(1);
+  }
+  const switching = target && switchChatHistoryBranch(host, target);
+  if (target === "descendant") {
+    branch.resolve({});
+    await vi.dynamicImportSettled();
+    expect(reads()).toHaveLength(2);
+  }
+  const activeRunIds = "ids" in scenario ? scenario.ids : [runId];
+  const activeLeafEntryId = rows.at(-1)?.["__openclaw"].id;
+  const sessionInfo = { ...savedHistory.sessionInfo, activeRunIds, activeLeafEntryId };
+  const result = { ...savedHistory, sessionInfo, messages: rows };
+  if (settings) {
+    const patch = Promise.withResolvers<Awaited<ReturnType<typeof host.sessions.patch>>>();
+    vi.spyOn(host.sessions, "patch").mockReturnValue(patch.promise);
+    const updating = patchChatSessionSettings(host, sessionKey, { model: "openai/example" });
+    history.resolve(result);
+    await vi.dynamicImportSettled();
+    expect(host.chatQueue[0]?.sendState).toBe("waiting-model");
+    settings.forEach((event) => change(event));
+    patch.resolve({ ok: true, path: "", key: sessionKey, entry: { sessionId } });
+    await updating;
+  } else if (name === "failed refresh") {
+    history.reject(unavailable);
+  } else {
+    history.resolve(result);
+  }
+  if (target === "selected") {
+    await vi.dynamicImportSettled();
+    expect(requestCalls(host.request, "chat.send")).toHaveLength(1);
+    sessionInfo.activeLeafEntryId = target;
+    branch.resolve({});
+  }
+  await sending;
+  if (switching) {
+    expect([await switching, host.chatDisplayedLeafEntryId]).toEqual([true, target]);
+  }
+  if (name === "failed refresh") {
+    expect(host.chatQueue[0]?.sendState).toBe("failed");
+    expect(host.chatQueue[0]?.sendError).toContain("History unavailable");
+    await flushChatQueueForEvent(host);
+  }
+  expect(reads()).toHaveLength(scenario.reads);
+  const sends = requestCalls(host.request, "chat.send").map(([, params]) => params);
+  const interrupt = { queueMode: "interrupt", expectedLeafEntryId: send };
+  expect(sends).toMatchObject([{ message: user.content }, ...(send ? [interrupt] : [])]);
+});
 
 const phases = [
   "committed",

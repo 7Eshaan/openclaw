@@ -38,6 +38,7 @@ import {
   captureSessionUpstreamLinkReadSource,
   prepareSessionUpstreamPresence,
 } from "../../sessions/session-upstream-links-runtime.js";
+import { BRANCH_SWITCH_BUSY } from "../../shared/session-branch-switch.js";
 import { captureOpenClawStateWorkerContext } from "../../state/openclaw-state-worker-context.js";
 import { getSessionRepositoryWorkspaceStore } from "../../state/session-repository-workspaces.js";
 import { authorizeGatewaySessionCreation, resolveCreatorSandbox } from "../operator-role-policy.js";
@@ -299,7 +300,7 @@ async function mutatePreparedSessionAtMessage({
       if (blockedByActiveRun) {
         reject(
           action === "switch"
-            ? "Branch switch is unavailable while the agent is working."
+            ? BRANCH_SWITCH_BUSY
             : `${action === "fork" ? "Fork" : "Rewind"} is unavailable while the agent is working.`,
           ErrorCodes.UNAVAILABLE,
         );

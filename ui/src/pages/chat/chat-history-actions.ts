@@ -6,6 +6,8 @@ import {
   MAX_VIDEO_BYTES,
   mediaKindFromMime,
 } from "@openclaw/media-core/constants";
+import { BRANCH_SWITCH_BUSY } from "../../../../src/shared/session-branch-switch.js";
+import { GatewayRequestError } from "../../api/gateway-connect-errors.ts";
 import type { SessionsRewindResult } from "../../api/types.ts";
 import type { ChatAttachment } from "../../lib/chat/chat-types.ts";
 import { formatUiError } from "../../lib/format-error.ts";
@@ -184,8 +186,15 @@ function beginChatBranchChange(state: ChatState, isCurrent: () => boolean) {
   const ready = Promise.withResolvers<boolean>();
   const change = { isCurrent, ready: ready.promise };
   changes.add(change);
-  return (history?: ReturnType<typeof loadChatHistory>) => {
+  return (history?: ReturnType<typeof loadChatHistory>, error?: unknown) => {
     if (changes.delete(change)) {
+      const refused =
+        error instanceof GatewayRequestError &&
+        error.gatewayCode === "UNAVAILABLE" &&
+        error.message === BRANCH_SWITCH_BUSY;
+      if (!history && !refused) {
+        chatHistoryRequests(state).branchEpoch++;
+      }
       ready.resolve(
         history
           ? history.then(
@@ -306,6 +315,7 @@ export async function switchChatHistoryBranch(
     await Promise.all([history, refreshChatBranches(state)]);
     return viewIsCurrent();
   } catch (error) {
+    finishChange(undefined, error);
     if (viewIsCurrent()) {
       setChatError(state, formatUiError(error));
       scheduleChatScroll(state);

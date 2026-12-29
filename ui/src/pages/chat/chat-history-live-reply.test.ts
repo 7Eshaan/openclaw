@@ -1,0 +1,142 @@
+/* @vitest-environment jsdom */
+import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
+import { assert, expect, it, vi } from "vitest";
+import { startConnect, useSocketHarness } from "../../api/gateway-handshake.test-support.ts";
+import * as setup from "../../lib/sessions/session-capability.test-support.ts";
+import { parseControlUiMockRequestFrame } from "../../test-helpers/control-ui-mock-wire.ts";
+import * as frames from "../../test-helpers/gateway-frames.test-support.ts";
+import { loadChatHistory } from "./chat-history.ts";
+import { makeChatPageHost, sessionId, sessionKey } from "./chat-pending-inputs.test-support.ts";
+import { checkQuietRunHistory } from "./chat-quiet-run.runtime.ts";
+import { handleSendChat } from "./chat-send-submit.ts";
+import { handlePageGatewayEvent } from "./chat-state-events.test-support.ts";
+import { useChatSendBrowserFixture } from "./outbox-browser.test-support.ts";
+
+useChatSendBrowserFixture();
+const createClient = useSocketHarness();
+const target = { sessionKey, currentSessionId: sessionId, requestHandlers: {} };
+const row = { key: sessionKey, sessionId, kind: "direct", hasActiveRun: false };
+const earlier = { role: "assistant", content: "Earlier", __openclaw: { id: "prior", seq: 1 } };
+const scenarios = ["prompt first", "start first", "stalled status", "missing final"];
+
+it.each(scenarios)("keeps live Chat connected after a slow acknowledgment: %s", async (order) => {
+  vi.stubGlobal("window", document.defaultView);
+  let sequence = 0;
+  vi.stubGlobal("crypto", { randomUUID: () => "request-" + ++sequence });
+  vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  const client = createClient({ url: "ws://example.test", clientName: "openclaw-control-ui" });
+  const { ws, connectFrame } = await startConnect(client);
+  const reply = (id: string, data: unknown) => ws.emitMessage(frames.gatewaySuccessFrame(id, data));
+  const emit = (key: string, data: unknown) => ws.emitMessage(frames.gatewayEventFrame(key, data));
+  reply(connectFrame.id, {
+    type: "hello-ok",
+    protocol: 4,
+    auth: { role: "operator", scopes: ["operator.read", "operator.write"], recoveryScope: "test" },
+    features: { methods: ["health.ping", "chat.send", "chat.history", "sessions.describe"] },
+    policy: { tickIntervalMs: 30_000 },
+  });
+  await vi.advanceTimersByTimeAsync(0);
+  const sessions = setup.createTestSessionCapability(setup.createGatewayHarness(client).gateway);
+  const host = makeChatPageHost({ ...target, client, sessions });
+  client.addEventListener((event) => handlePageGatewayEvent(host, event));
+  const pendingInputs = { items: [], total: 0, queuedCount: 0 };
+  const seed = { sessionId, messages: [earlier], deltaCursor: "first", pendingInputs };
+  let history: unknown = { ...seed, sessionInfo: { ...row, activeLeafEntryId: "branch" } };
+  const sent = Promise.withResolvers<string>();
+  const sends: unknown[] = [];
+  const [reads, probes]: [number[], number[]] = [[], []];
+  const timings: Record<string, number[]> = { "chat.history": reads, "sessions.describe": probes };
+  const send = ws.send.bind(ws);
+  vi.spyOn(ws, "send").mockImplementation((data) => {
+    send(data);
+    const { id, method, params } = parseControlUiMockRequestFrame(data) ?? {};
+    assert(typeof id === "string" && typeof method === "string");
+    timings[method]?.push(performance.now());
+    const result = method === "chat.history" ? history : {};
+    if (method === "chat.send" && sends.push(params) === 1) {
+      sent.resolve(id);
+    } else if (result && method !== "health.ping" && method !== "sessions.describe") {
+      queueMicrotask(() => reply(id, result));
+    }
+  });
+  await loadChatHistory(host, { deferBranches: true });
+  history = undefined;
+  reads.length = 0;
+  const sending = handleSendChat(host, "Where?");
+  const requestId = await sent.promise;
+  const runId = asOptionalRecord(sends[0])?.idempotencyKey;
+  assert(typeof runId === "string");
+  expect(sends[0]).toMatchObject({ expectedLeafEntryId: "branch" });
+  const advance = async (ms: number) => {
+    for (let left = ms; left > 0; left -= 3_500) {
+      await vi.advanceTimersByTimeAsync(Math.min(left, 3_500));
+      emit("tick", {});
+    }
+  };
+  await advance(7_000);
+  reply(requestId, { status: "started", runId, messageSeq: 2 });
+  expect(await sending).toBe(true);
+  const ack = performance.now();
+  const at = (elapsed: number) => advance(ack + elapsed - performance.now());
+  const sample = checkQuietRunHistory.bind(null, {}, host, sessions, () => true);
+  const input = { id: "input", seq: 2, idempotencyKey: runId + ":user" };
+  const user = { role: "user", content: "Where?", __openclaw: input };
+  const live = { sessionKey, sessionId, hasActiveRun: true, activeRunIds: [runId] };
+  const statusOnly = order === "stalled status";
+  await at(2_300);
+  await sample();
+  if (!statusOnly) {
+    const start = () => emit("sessions.changed", { ...live, reason: "agent.run.started" });
+    const echo = () =>
+      emit("session.message", { ...live, messageId: "input", messageSeq: 2, message: user });
+    const [first, second] = order === "start first" ? [start, echo] : [echo, start];
+    await at(4_800);
+    first();
+    await advance(10);
+    second();
+  }
+  await at(7_300);
+  const checking = sample();
+  if (statusOnly) {
+    await at(8_300);
+    void sessions.describe({ key: sessionKey }, { timeoutMs: 25_000 }).catch(() => {});
+  }
+  const message = { role: "assistant", content: "Here!" };
+  const answer = { ...message, stopReason: "stop", __openclaw: { id: "reply", seq: 3, runId } };
+  const messages = [earlier, user, answer];
+  const sessionInfo = { ...row, activeLeafEntryId: "tip", status: "done", lastRunId: runId };
+  const completed = { sessionId, messages, sessionInfo, deltaCursor: "done" };
+  if (order === "missing final") {
+    await at(37_299);
+    expect(reads).toHaveLength(0);
+    expect(probes).toEqual([ack + 7_300]);
+    history = completed;
+    await advance(1);
+    await checking;
+    expect(reads).toEqual([ack + 37_300]);
+  } else {
+    await at(statusOnly ? 10_000 : 32_700);
+    emit("chat", { sessionKey, runId, state: "delta", message: { ...message, content: "Here" } });
+    expect(host.chatStream).toBe("Here");
+    await at(44_600);
+    await checking;
+    expect.soft(reads).toEqual([]);
+    expect.soft(probes.map((time) => time - ack)).toEqual(statusOnly ? [7_300, 8_300] : [7_300]);
+    emit("session.message", { ...live, runId, message: answer, messageId: "reply", messageSeq: 3 });
+    history = completed;
+    emit("chat", { sessionKey, runId, state: "final", message });
+    await at(68_299);
+    expect(ws.lastClose).toBeNull();
+    expect(reads).toHaveLength(1);
+  }
+  expect(host.chatRunId).toBeNull();
+  expect(host.chatMessages).toEqual(messages);
+  if (statusOnly) {
+    await advance(1);
+    expect(ws.lastClose).toEqual({ code: 4000, reason: "gateway first reply timeout" });
+  } else if (order !== "missing final") {
+    await handleSendChat(host, "And tomorrow?");
+    const next = { message: "And tomorrow?", expectedLeafEntryId: "tip" };
+    expect(sends).toMatchObject([{ message: "Where?" }, next]);
+  }
+});

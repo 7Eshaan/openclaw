@@ -81,6 +81,7 @@ type ChatHistoryLoadState =
       sessionInfo: ChatHistoryResult["sessionInfo"];
       deltaCursor?: string;
       sessionId?: string | null;
+      acknowledgedPrompt?: { runId: string; messageSeq: number; leaf: string };
     }
   | ({
       phase: "failed";
@@ -95,6 +96,7 @@ export type ChatRefreshSendTarget = {
   history: CommittedChatHistory;
   leaf: string | null | undefined;
   refreshing: boolean;
+  interrupt?: () => string | undefined;
 };
 
 type ChatHistoryPaneRequests = {
@@ -103,6 +105,7 @@ type ChatHistoryPaneRequests = {
   windowReset?: { isCurrent: () => boolean };
   historyVersion: number;
   branchVersion: number;
+  branchEpoch: number;
   branchQuery: ChatBranchesQueryReceipt | undefined;
   branchInterest?: string;
   branchDataScope: string | undefined;
@@ -151,6 +154,7 @@ export function chatHistoryRequests(owner: object): ChatHistoryPaneRequests {
     requests = {
       historyVersion: 0,
       branchVersion: 0,
+      branchEpoch: 0,
       branchQuery: undefined,
       branchDataScope: undefined,
       subscriptionGeneration: 0,
@@ -347,7 +351,9 @@ export function ownsChatInputHistory(state: ChatState): boolean {
 }
 
 export function invalidateChatInputHistory(state: ChatState, replaceTranscript = true) {
-  chatHistoryRequests(state).recallInvalidated = true;
+  const requests = chatHistoryRequests(state);
+  requests.branchEpoch++;
+  requests.recallInvalidated = true;
   if (replaceTranscript) {
     delete state.chatLocalInputHistoryBySession?.[state.sessionKey];
   }
@@ -367,6 +373,12 @@ export function canRecallChatInput(state: ChatState, phase: "start" | "continue"
 export function getAcceptedChatHistorySessionId(state: ChatState) {
   const sessionId = state.connected ? getAcceptedPaneHistory(state)?.sessionId : undefined;
   return sessionId && sessionId === state.currentSessionId ? sessionId : undefined;
+}
+
+export function isFirstDirectSend(item: ChatQueueItem) {
+  const queued = item.queueMode || item.displayTargetRunId || item.waitingForInjection;
+  const special = item.offlineTarget || item.intent || item.localCommandName;
+  return item.sendState === "sending" && item.sendAttempts === 1 && !queued && !special;
 }
 
 export function matchesChatSendTarget(state: ChatState, target: CommittedChatHistory) {
@@ -435,6 +447,9 @@ export function getChatRefreshSendTarget(state: ChatState): ChatRefreshSendTarge
 export function resolveChatRefreshSendLeaf(state: ChatState, target?: ChatRefreshSendTarget) {
   if (!target || !state.connected || !matchesChatSendTarget(state, target.history)) {
     return undefined;
+  }
+  if (target.interrupt) {
+    return state.chatLoading ? undefined : target.interrupt();
   }
   const history = chatHistoryRequests(state).sendTarget;
   if (!history) {

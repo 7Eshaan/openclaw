@@ -11,6 +11,7 @@ export type QuietRunProbe = {
     runId: string;
     historyVersion: number;
     streamLength: number;
+    leaf: ChatPageHost["chatDisplayedLeafEntryId"];
     startup: ChatPageHost["chatRunStartup"];
     readAfter: number;
   };
@@ -31,6 +32,7 @@ export async function checkQuietRunHistory(
     return;
   }
   const { chatRunId: runId, chatRunStartup: startup } = state;
+  const leaf = state.chatDisplayedLeafEntryId;
   const requests = chatHistoryRequests(state);
   const { historyVersion, delayedAck } = requests;
   const streamLength = state.chatStream?.length ?? 0;
@@ -55,9 +57,10 @@ export async function checkQuietRunHistory(
     previous?.runId !== runId ||
     previous.historyVersion !== historyVersion ||
     previous.streamLength !== streamLength ||
+    previous.leaf !== leaf ||
     previous.startup !== startup
   ) {
-    previous = { runId, historyVersion, streamLength, startup, readAfter: now + 30_000 };
+    previous = { runId, historyVersion, streamLength, leaf, startup, readAfter: now + 30_000 };
     probe.observation = previous;
   }
   const normalDeadline = previous.readAfter;
@@ -73,7 +76,7 @@ export async function checkQuietRunHistory(
   const timeoutMs = beforeDeadline ? normalDeadline - now : DEFAULT_GATEWAY_REQUEST_TIMEOUT_MS;
   previous.readAfter = Infinity;
   const result = await sessions
-    .describe({ key: sessionKey, agentId }, { client, refresh: true, timeoutMs })
+    .describe({ key: sessionKey, agentId }, { client, refresh: true, timeoutMs, background: true })
     .catch(() => undefined);
   if (probe.observation !== previous) {
     return;
