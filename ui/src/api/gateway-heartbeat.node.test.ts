@@ -242,16 +242,37 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     },
   );
 
-  it.each(["confirmation", "refocus", "quiet gap", "fast stall", "recheck", "progress"])(
+  it("keeps the wake reply window for an approval sent during a pending opening", async () => {
+    const client = createClient(webchat);
+    const ws = await openChat(client, 30, 100);
+    const opening = startChat(client, subscribeMethod);
+    await vi.advanceTimersByTimeAsync(0);
+    Object.assign(document, { visibilityState: "hidden" });
+    await vi.advanceTimersByTimeAsync(26_000);
+    Object.assign(document, { visibilityState: "visible" });
+    client.checkInboundSilence(true);
+    const method = "exec.approval.resolve";
+    const result = client.request(method, { id: "example", decision: "deny" }).catch(asError);
+    const { id } = JSON.parse(ws.sent.at(-1)!);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(ws.lastClose).toBeNull();
+    ws.emitMessage(gatewaySuccessFrame(id, { ok: true }));
+    expect(await result).toEqual({ ok: true });
+    expect(await opening).toMatchObject(sentTimeout);
+    expect(ws.sent.filter((frame) => JSON.parse(frame).method === method)).toHaveLength(1);
+    client.stop();
+  });
+
+  it.each(["confirmation", "refocus", "quiet gap", "fast stall", "recheck", "progress", "ping"])(
     "bounds multipart history after %s",
     async (mode) => {
       const client = createClient(webchat);
       const recheck = mode === "recheck";
       const stall = mode === "fast stall" || recheck;
-      const continuous = mode === "progress";
+      const continuous = mode === "progress" || mode === "ping";
       const ws = recheck
         ? await openChat(client, 2_400)
-        : await openChat(client, 30, continuous ? 0 : stall ? 100 : 8_000);
+        : await openChat(client, 30, mode === "progress" ? 0 : stall || continuous ? 100 : 8_000);
       const before = probes(ws).length;
       const start = Date.now();
       const until = (ms: number) => vi.advanceTimersByTimeAsync(start + ms - Date.now());
