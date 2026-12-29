@@ -793,7 +793,7 @@ export class GatewayBrowserClient {
     if (probe && (age >= probe.expiresAfterMs || (idleMs >= limit && !this.#awaitingReply.size))) {
       const calls = [...this.#awaitingReply.values()];
       const send = calls.some((r) => r.chat && r.kind === "send");
-      const read = calls.find((r) => r.chat && r.kind === "read");
+      const read = calls.find((r) => r.kind === "read" && (r.chat || r.window));
       const joined = read && calls[0]?.kind && read.monotonic <= probe.started.monotonic;
       if (probe.span && (send ? joined || age < probe.span : read)) {
         return;

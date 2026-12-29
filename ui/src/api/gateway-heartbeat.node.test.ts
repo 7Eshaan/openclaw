@@ -241,7 +241,7 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     },
   );
 
-  it.each(["confirmation", "refocus", "fast stall"])(
+  it.each(["confirmation", "refocus", "quiet gap", "fast stall"])(
     "bounds multipart history after %s",
     async (mode) => {
       const client = createClient(webchat);
@@ -275,18 +275,22 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
         expect(await opening).toMatchObject({ ...sentTimeout, timeoutMs: 30_000 });
       } else {
         const refocus = mode === "refocus";
-        if (refocus) {
+        if (mode !== "confirmation") {
           await until(10_000);
           part(0);
-          client.checkInboundSilence(true);
         }
-        await until(refocus ? 10_100 : 17_100);
-        const ping = probes(ws)[before + 1];
-        assert.isDefined(ping);
-        ws.emitMessage(gatewaySuccessFrame(ping.id, {}));
-        await until(25_000);
-        ws.emitMessage({ type: "event", event: "tick" });
-        if (!refocus) {
+        if (mode !== "quiet gap") {
+          if (refocus) {
+            client.checkInboundSilence(true);
+          }
+          await until(refocus ? 10_100 : 17_100);
+          const ping = probes(ws)[before + 1];
+          assert.isDefined(ping);
+          ws.emitMessage(gatewaySuccessFrame(ping.id, {}));
+          await until(25_000);
+          ws.emitMessage({ type: "event", event: "tick" });
+        }
+        if (mode === "confirmation") {
           await until(45_000);
           part(0);
         }
