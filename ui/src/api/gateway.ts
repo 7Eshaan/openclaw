@@ -435,6 +435,9 @@ export class GatewayBrowserClient {
         this.#slow ||= timing.method === "connect" && timing.durationMs >= SLOW_RTT_MS;
         const waiting = this.#awaitingReply.get(timing.id);
         void (waiting && Object.assign(waiting, { chat: undefined, window: undefined }));
+        const canceled = this.#replyParts && timing.errorCode === "CLIENT_ABORTED";
+        const drop = canceled && timing.method !== "sessions.messages.subscribe";
+        void (drop && this.#awaitingReply.delete(timing.id) && this.#armFirstReplyTimer());
         this.#replyParts?.retire(timing.id);
         this.#opts.onRequestTiming?.(timing);
       },
@@ -783,10 +786,11 @@ export class GatewayBrowserClient {
     const delay = Math.max(1_000, Math.min(18_000, 32_000 - this.#lastProbeRoundTripMs));
     const limit = probe?.idle && this.#lastProbeRoundTripMs < 14_000 ? 33_000 : 34_000;
     if (probe && (age >= probe.expiresAfterMs || (idleMs >= limit && !this.#awaitingReply.size))) {
-      const pending = [...this.#awaitingReply.values()];
-      const has = (kind: Pending["kind"]) => pending.some((r) => r.chat && r.kind === kind);
-      const send = pending[0]?.kind !== "read" && has("send");
-      if (probe.span && (send ? age < probe.span : has("read"))) {
+      const calls = [...this.#awaitingReply.values()];
+      const send = calls.some((r) => r.chat && r.kind === "send");
+      const read = calls.find((r) => r.chat && r.kind === "read");
+      const joined = read && calls[0]?.kind && read.monotonic <= probe.started.monotonic;
+      if (probe.span && (send ? joined || age < probe.span : read)) {
         return;
       }
       if (!wake) {
@@ -850,8 +854,7 @@ export class GatewayBrowserClient {
           const cap = (warm ? left : CHAT_WAIT_MS - used) + 2 * INBOUND_SILENCE_CHECK_INTERVAL_MS;
           const grace = this.#unrepeatable.size || left > 0 ? 2 * WAKE_REPLY_GRACE_MS : dial;
           probe.expiresAfterMs = rpc && !slept ? left : Math.min(capMs, Math.max(grace, left));
-          const read = Math.max(INBOUND_SILENCE_PROBE_TIMEOUT_MS, probe.expiresAfterMs);
-          probe.recovery = cap > 0 ? Math.min(read, cap) : read;
+          probe.recovery = Math.min(cap > 0 ? cap : capMs, Math.max(10_000, probe.expiresAfterMs));
         } else if (epoch) {
           probe.expiresAfterMs = rpc ? Math.max(1, left) : capMs;
         } else {
@@ -1145,15 +1148,14 @@ export class GatewayBrowserClient {
           !options?.background &&
           ((!longOperation && !options?.detachedCommand) || this.#supportsReceipts)
         ) {
-          const page = method === "chat.history" && this.#slow;
+          const page = this.#slow && (method === "chat.history" || query);
           const chat = query || page || (method === "chat.send" && !options?.detachedCommand);
           const extended = this.#slow && (timeoutMs ?? 0) >= FIRST_REPLY_TIMEOUT_MS;
           const first = (this.#silentSendAt.first ??= chat || extended ? true : { ...now });
           void (this.#inboundSilenceProbe?.idle && this.#clearInboundSilenceProbe());
           const probe = this.#inboundSilenceProbe;
           if (this.#replyParts && chat) {
-            const read = window || page || !this.hello || (query && this.#slow);
-            const kind = read ? "read" : body?.sessionKey ? "send" : null;
+            const kind = window || page || !this.hello ? "read" : body?.sessionKey ? "send" : null;
             const granted = (this.#slow || kind) && (first === true ? now : first);
             const last = this.#lastInboundActivityAt;
             const grant = this.#chatGrant(probe?.recovery ? "live" : undefined);
@@ -1189,7 +1191,8 @@ export class GatewayBrowserClient {
         if (phase && this.#connectionHello) {
           const left = DEFAULT_TIMEOUT_MS - elapsedMs((start ??= watchTime()));
           const live = phase === "part" && elapsedMs((progress ??= this.#lastPart)) >= SLOW_RTT_MS;
-          if (this.#lastProbeRoundTripMs < SLOW_RTT_MS && (left > 0 || !live)) {
+          const late = phase !== "start" && left < -5_000 && elapsedMs(this.#lastPart) < 5_000;
+          if (!late && this.#lastProbeRoundTripMs < SLOW_RTT_MS && (left > 0 || !live)) {
             const ms = left > 0 ? left : left + UNANSWERED_REQUEST_SILENCE_MS;
             const probe = left > 0 && (phase === "start" || this.#slow);
             timer = setTimeout(() => (probe && hold() ? window?.("start") : expire()), ms);
