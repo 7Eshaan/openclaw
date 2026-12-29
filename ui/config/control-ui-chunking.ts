@@ -38,7 +38,6 @@ const chatPresentationModules = new Set([
   "src/agents/tool-display-name.ts",
   "ui/src/i18n/locales/en-chat-details.ts",
   "ui/src/i18n/locales/en-file-preview.ts",
-  "ui/src/pages/chat/components/chat-environment-content.tsx",
 ]);
 
 const bootEntryRoutes = new Map(
@@ -175,7 +174,6 @@ export function controlUiStableChunkName(id: string): string | undefined {
     case "ui/src/components/file-kind.ts":
     case "ui/src/lib/shortest-suffix-labels.ts":
     case "ui/src/lib/text-direction.ts":
-    case "ui/src/lib/reactive/application-native.ts":
     case "ui/src/lib/reactive/document-root-attributes.ts":
     case "ui/src/lib/chat/follow-up-mode.ts":
     case "ui/src/lib/sessions/session-archive-reason.ts":
@@ -192,7 +190,6 @@ export function controlUiStableChunkName(id: string): string | undefined {
     case "ui/src/pages/plugins/icon-loader.ts":
     case "ui/src/components/desktop/desktop-source.ts":
     case "ui/src/components/solid/panel-loading-skeleton.tsx":
-    case "ui/src/components/solid/sanitized-html.tsx":
     case "ui/src/components/solid/checkbox.tsx":
     case "ui/src/lib/session-progress-cards.ts":
     case "ui/src/pages/templates/creator-publication.ts":
