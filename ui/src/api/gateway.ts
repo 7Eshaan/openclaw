@@ -842,13 +842,13 @@ export class GatewayBrowserClient {
       }
       const start = epoch ?? (rpc?.window && !rpc.chat ? this.#lastInboundActivityAt : rpc);
       if (start) {
-        const requestAge = rpc?.chat ? elapsedMs(rpc, now) - INBOUND_SILENCE_CHECK_INTERVAL_MS : 0;
-        const remaining = CHAT_WAIT_MS - Math.max(elapsedMs(start, now), requestAge);
+        const used = Math.max(elapsedMs(start, now), rpc?.chat ? elapsedMs(rpc, now) - 1_000 : 0);
+        const rest = (this.#shownAt === now && rpc?.kind === "send" ? 34_000 : CHAT_WAIT_MS) - used;
         const warm = rpc && rpc === this.#lastInboundActivityAt.pipeline;
-        const left = warm ? Math.max(remaining, DEFAULT_TIMEOUT_MS - gapMs) : remaining;
+        const left = warm ? Math.max(rest, DEFAULT_TIMEOUT_MS - gapMs) : rest;
         const capMs = Math.min(probe.expiresAfterMs, CHAT_WAIT_MS - UNANSWERED_REQUEST_SILENCE_MS);
         if (slept || (wake && epoch && left > 0)) {
-          const cap = left + 2 * INBOUND_SILENCE_CHECK_INTERVAL_MS;
+          const cap = (warm ? left : CHAT_WAIT_MS - used) + 2 * INBOUND_SILENCE_CHECK_INTERVAL_MS;
           const grace = this.#unrepeatable.size || left > 0 ? 2 * WAKE_REPLY_GRACE_MS : dial;
           probe.expiresAfterMs = rpc && !slept ? left : Math.min(capMs, Math.max(grace, left));
           const read = Math.max(INBOUND_SILENCE_PROBE_TIMEOUT_MS, probe.expiresAfterMs);
