@@ -159,7 +159,6 @@ export function controlUiStableChunkName(id: string): string | undefined {
       return "template-draft-runtime";
     case "src/shared/dedupe-by-key.ts":
       return "control-ui-boot-shared";
-    case "ui/src/lib/text-diff.ts":
     case "ui/src/pages/chat/components/chat-message-media.ts":
     case "ui/src/pages/chat/components/chat-message-deferred.tsx":
     case "ui/src/pages/chat/components/widget-preview-layout.ts":
@@ -168,7 +167,6 @@ export function controlUiStableChunkName(id: string): string | undefined {
     case "src/shared/weak-owner-map.ts":
     case "src/shared/agent-run-status.ts":
     case "ui/src/app/assistant-media.ts":
-    case "ui/src/lib/image-download.ts":
     case "ui/src/lib/download.ts":
     case "src/shared/html-escape.ts":
     case "src/utils/message-channel-constants.ts":
@@ -190,7 +188,6 @@ export function controlUiStableChunkName(id: string): string | undefined {
     case "ui/src/components/session-menu-data.ts":
     case "ui/src/components/session-placement-action.ts":
     case "src/config/required-worker-profile.ts":
-    case "ui/src/app/native-editor-locality.runtime.ts":
     case "ui/src/app/native-gateways.runtime.ts":
     case "ui/src/pages/plugins/icon-loader.ts":
     case "ui/src/components/desktop/desktop-source.ts":

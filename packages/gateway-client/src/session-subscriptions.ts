@@ -2,6 +2,7 @@ import type { ErrorShape, SessionsMessagesSubscribeParams } from "@openclaw/gate
 import { normalizeAgentIdStrict } from "@openclaw/normalization-core/agent-id";
 import { generateUUID } from "@openclaw/normalization-core/uuid";
 import type { GatewayProtocolRequestOptions } from "./protocol-request.js";
+import { GatewayProtocolRequestTimeoutError as Expiry } from "./protocol-request.js";
 import { DEFAULT_GATEWAY_REQUEST_TIMEOUT_MS } from "./timeouts.js";
 
 export type GatewaySessionMessageRequestClient = {
@@ -198,7 +199,8 @@ export class GatewaySessionMessageSubscriptionCoordinator {
         entry.ready = includeApprovals
           ? this.#startApprovalRequest(entry, waiter, true)
           : this.#requestSubscribe(entry, { waiter });
-        void entry.ready.catch(() => undefined);
+        const clean = (e: unknown) => e instanceof Expiry && e.requestSent && this.#release(entry);
+        void entry.ready.catch<void | false>(waiter.initialHistory && clean).catch(() => {});
       }
       const result = await this.#acquireCapability(entry, waiter);
       signal?.throwIfAborted();

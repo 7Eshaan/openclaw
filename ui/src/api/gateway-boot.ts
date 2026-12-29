@@ -215,7 +215,6 @@ export class EarlyGateway {
     const drain = () => this.drain();
     if (this.owner && owns && historyMatches && live()) {
       clearTimeout(this.timeout);
-      this.client.releasingHistory = (query) => query === this.history && !live();
       options.signal?.addEventListener("abort", drain, { once: true });
     }
     const release: GatewaySessionMessageSubscription[] = [];
@@ -249,7 +248,6 @@ export class EarlyGateway {
       }
       return subscription;
     } finally {
-      this.client.releasingHistory = undefined;
       options.signal?.removeEventListener("abort", drain);
       this.drain();
       const free = drop ?? this.subscriptionRuntime?.releaseGatewaySessionMessageSubscription;
