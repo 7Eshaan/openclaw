@@ -123,10 +123,8 @@ export function captureInterruptTarget(host: ChatHost) {
     if (requests.acceptedHistory === history) {
       return leaf;
     }
-    const active = getAcceptedChatHistorySession(host);
-    const ids = active?.activeRunIds;
-    const current =
-      active?.hasActiveRun === true && (!ids || (ids.length === 1 && ids[0] === runId));
+    const { hasActiveRun, activeRunIds: ids } = getAcceptedChatHistorySession(host) ?? {};
+    const current = hasActiveRun === true && (!ids || (ids.length === 1 && ids[0] === runId));
     const { entries } = getChatSessionProjection(host);
     const tail = entries.at(-1)?.identity;
     const saved = (m: typeof tail) => m?.id && !m.isImported && m.runId === runId;

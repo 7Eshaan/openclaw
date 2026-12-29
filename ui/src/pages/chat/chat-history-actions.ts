@@ -192,7 +192,7 @@ function beginChatBranchChange(state: ChatState, isCurrent: () => boolean) {
         error instanceof GatewayRequestError &&
         error.gatewayCode === "UNAVAILABLE" &&
         error.message === BRANCH_SWITCH_BUSY;
-      if (!history && !refused) {
+      if (!history && !refused && isCurrent()) {
         chatHistoryRequests(state).branchEpoch++;
       }
       ready.resolve(

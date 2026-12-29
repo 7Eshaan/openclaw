@@ -155,7 +155,8 @@ it.each([
   { name: "same-run tool result", reads: 1, rows: tool, send: "descendant" },
   { name: "branch switch", reads: 2, target: "selected" },
   { name: "refused switch", failure: busy, reads: 1, send: "input" },
-  { name: "already switching", reads: 1, send: "input" },
+  { name: "already switching", from: sessionKey, reads: 1, send: "input" },
+  { name: "late timeout in another chat", from: "agent:main:other", reads: 1, send: "input" },
   { name: "refusal after remote switch", failure: busy, reads: 2, before: remote, rows: child },
   { name: "uncertain switch", failure: reject("Storage unavailable"), reads: 1 },
   { name: "switch timeout", failure: lost, reads: 1 },
@@ -177,16 +178,17 @@ it.each([
 ])("checks an interrupt before its saved echo: $name", async (scenario) => {
   const chat = await acknowledged();
   const { host, change, settle, reads, savedHistory } = chat;
-  const { name, target, settings, send, rows = savedHistory.messages } = scenario;
+  const { name, target, settings, from, send, rows = savedHistory.messages } = scenario;
   const unavailable = new Error("History unavailable");
   const history = Promise.withResolvers<unknown>();
   const branch = Promise.withResolvers<object>();
-  const started = Promise.resolve({ runId: "next", status: "started" });
-  const commands: Record<string, Promise<unknown>> = {
+  const rpc: Record<string, unknown> = {
     "chat.history": history.promise,
     "sessions.branches.switch": branch.promise,
+    "sessions.list": sessionsResult([]),
   };
-  host.request.mockImplementation((method) => commands[method] ?? started);
+  host.request.mockImplementation(async (key) => rpc[key] ?? { runId: "next", status: "started" });
+  const sends = () => requestCalls(host.request, "chat.send").map(([, params]) => params);
   change("agent.run.started");
   if (!("concurrent" in scenario) && !settings) {
     expect(reads()).toHaveLength(0);
@@ -198,17 +200,18 @@ it.each([
     await loadChatHistory(host, { deferBranches: true });
     expect(getChatHistoryLoadState(host).phase).toBe("failed");
   }
-  const pending = name === "already switching" && switchChatHistoryBranch(host, "selected");
+  host.sessionKey = from ?? sessionKey;
+  const pending = from && switchChatHistoryBranch(host, "selected");
+  host.sessionKey = sessionKey;
   const sending = handleSendChat(host, "Change trains", { followUpMode: "interrupt" });
   await vi.dynamicImportSettled();
   if (pending) {
-    expect(requestCalls(host.request, "chat.send")).toHaveLength(1);
-    branch.reject(busy);
+    expect([sends().length, reads().length]).toEqual([1, from === sessionKey ? 0 : 1]);
+    branch.reject(from === sessionKey ? busy : lost);
     expect(await pending).toBe(false);
     await vi.dynamicImportSettled();
   }
-  expect(reads()).toHaveLength(name === "prior failed refresh" ? 2 : 1);
-  expect(requestCalls(host.request, "chat.send")).toHaveLength(1);
+  expect([sends().length, reads().length]).toEqual([1, name === "prior failed refresh" ? 2 : 1]);
   scenario.before?.(chat);
   if (scenario.failure) {
     host.request.mockRejectedValueOnce(scenario.failure);
@@ -242,7 +245,7 @@ it.each([
   }
   if (target === "selected") {
     await vi.dynamicImportSettled();
-    expect(requestCalls(host.request, "chat.send")).toHaveLength(1);
+    expect(sends()).toHaveLength(1);
     sessionInfo.activeLeafEntryId = target;
     branch.resolve({});
   }
@@ -256,9 +259,8 @@ it.each([
     await flushChatQueueForEvent(host);
   }
   expect(reads()).toHaveLength(scenario.reads);
-  const sends = requestCalls(host.request, "chat.send").map(([, params]) => params);
   const interrupt = { queueMode: "interrupt", expectedLeafEntryId: send };
-  expect(sends).toMatchObject([{ message: user.content }, ...(send ? [interrupt] : [])]);
+  expect(sends()).toMatchObject([{ message: user.content }, ...(send ? [interrupt] : [])]);
 });
 
 const phases = [
