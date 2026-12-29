@@ -1,6 +1,6 @@
 /* @vitest-environment jsdom */
 import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
-import { assert, expect, it, vi } from "vitest";
+import { assert, expect, it, onTestFinished, vi } from "vitest";
 import { startConnect, useSocketHarness } from "../../api/gateway-handshake.test-support.ts";
 import * as setup from "../../lib/sessions/session-capability.test-support.ts";
 import { parseControlUiMockRequestFrame } from "../../test-helpers/control-ui-mock-wire.ts";
@@ -46,9 +46,7 @@ it.each(scenarios)("keeps live Chat connected after a slow acknowledgment: %s", 
   const sends: unknown[] = [];
   const [reads, probes]: [number[], number[]] = [[], []];
   const timings: Record<string, number[]> = { "chat.history": reads, "sessions.describe": probes };
-  const send = ws.send.bind(ws);
   vi.spyOn(ws, "send").mockImplementation((data) => {
-    send(data);
     const { id, method, params } = parseControlUiMockRequestFrame(data) ?? {};
     assert(typeof id === "string" && typeof method === "string");
     timings[method]?.push(performance.now());
@@ -67,17 +65,13 @@ it.each(scenarios)("keeps live Chat connected after a slow acknowledgment: %s", 
   const runId = asOptionalRecord(sends[0])?.idempotencyKey;
   assert(typeof runId === "string");
   expect(sends[0]).toMatchObject({ expectedLeafEntryId: "branch" });
-  const advance = async (ms: number) => {
-    for (let left = ms; left > 0; left -= 3_500) {
-      await vi.advanceTimersByTimeAsync(Math.min(left, 3_500));
-      emit("tick", {});
-    }
-  };
-  await advance(7_000);
+  const ticks = setInterval(() => emit("tick", {}), 3_500);
+  onTestFinished(() => clearInterval(ticks));
+  await vi.advanceTimersByTimeAsync(7_000);
   reply(requestId, { status: "started", runId, messageSeq: 2 });
   expect(await sending).toBe(true);
   const ack = performance.now();
-  const at = (elapsed: number) => advance(ack + elapsed - performance.now());
+  const at = (elapsed: number) => vi.advanceTimersByTimeAsync(ack + elapsed - performance.now());
   const sample = checkQuietRunHistory.bind(null, {}, host, sessions, () => true);
   const input = { id: "input", seq: 2, idempotencyKey: runId + ":user" };
   const user = { role: "user", content: "Where?", __openclaw: input };
@@ -92,7 +86,7 @@ it.each(scenarios)("keeps live Chat connected after a slow acknowledgment: %s", 
     const [first, second] = order === "start first" ? [start, echo] : [echo, start];
     await at(4_800);
     first();
-    await advance(10);
+    await at(4_810);
     second();
   }
   await at(7_300);
@@ -111,7 +105,7 @@ it.each(scenarios)("keeps live Chat connected after a slow acknowledgment: %s", 
     expect(reads).toHaveLength(0);
     expect(probes).toEqual([ack + 7_300]);
     history = completed;
-    await advance(1);
+    await at(37_300);
     await checking;
     expect(reads).toEqual([ack + 37_300]);
   } else {
@@ -132,7 +126,7 @@ it.each(scenarios)("keeps live Chat connected after a slow acknowledgment: %s", 
   expect(host.chatRunId).toBeNull();
   expect(host.chatMessages).toEqual(messages);
   if (statusOnly) {
-    await advance(1);
+    await at(68_300);
     expect(ws.lastClose).toEqual({ code: 4000, reason: "gateway first reply timeout" });
   } else if (order !== "missing final") {
     await handleSendChat(host, "And tomorrow?");

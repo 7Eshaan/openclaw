@@ -117,21 +117,23 @@ export function captureInterruptTarget(host: ChatHost) {
   }
   const { runId, messageSeq, leaf } = history.acknowledgedPrompt;
   const interrupt = () => {
-    if (requests.branchEpoch !== branchEpoch || host.chatRunId !== runId) {
-      return undefined;
+    const live = host.chatRunId === runId;
+    const sameBranch = requests.branchEpoch === branchEpoch;
+    if (!sameBranch || requests.acceptedHistory === history) {
+      return sameBranch && live ? leaf : undefined;
     }
-    if (requests.acceptedHistory === history) {
-      return leaf;
-    }
-    const { hasActiveRun, activeRunIds: ids } = getAcceptedChatHistorySession(host) ?? {};
-    const current = hasActiveRun === true && (!ids || (ids.length === 1 && ids[0] === runId));
+    const session = getAcceptedChatHistorySession(host);
+    const { hasActiveRun, activeRunIds: ids, lastRunId } = session ?? {};
+    const current = live
+      ? hasActiveRun === true && (!ids || (ids.length === 1 && ids[0] === runId))
+      : hasActiveRun === false && lastRunId === runId && !ids?.length && !hasDirectSessionRun(host);
     const { entries } = getChatSessionProjection(host);
     const tail = entries.at(-1)?.identity;
     const saved = (m: typeof tail) => m?.id && !m.isImported && m.runId === runId;
     const input = (m: typeof tail) => m?.role === "user" && m.sequence === messageSeq && saved(m);
-    const reply = tail?.role === "assistant" || tail?.role === "toolresult";
+    const reply = tail?.role === "assistant" || (live && tail?.role === "toolresult");
     const child = reply && saved(tail) && (tail.sequence ?? 0) > messageSeq;
-    const valid = input(tail) || (child && entries.some((e) => input(e.identity)));
+    const valid = (live && input(tail)) || (child && entries.some((e) => input(e.identity)));
     const id = tail?.id;
     return current && valid && id && id === host.chatDisplayedLeafEntryId ? id : undefined;
   };
@@ -226,7 +228,7 @@ export function waitForQueuedChatHistory(
     const session =
       settled.phase === "committed" ? settled.sessionInfo : getAcceptedChatHistorySession(host);
     const ready =
-      !interrupt &&
+      (!interrupt || resolveChatRefreshSendLeaf(host, options?.refreshTarget)) &&
       current.queueMode &&
       current.sendState !== "failed" &&
       !current.sendAttempts &&

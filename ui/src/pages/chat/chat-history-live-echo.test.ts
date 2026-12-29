@@ -152,6 +152,8 @@ it.each([
   { name: "sibling branch", reads: 1, rows: [seed, siblingRow] },
   { name: "unproven descendant", reads: 1, rows: unproven },
   { name: "same-run descendant", reads: 1, rows: child, send: "descendant" },
+  { name: "completed run", idle: runId, reads: 1, rows: child, send: "descendant" },
+  { name: "different completed run", idle: "other", reads: 1, rows: child },
   { name: "same-run tool result", reads: 1, rows: tool, send: "descendant" },
   { name: "branch switch", reads: 2, target: "selected" },
   { name: "refused switch", failure: busy, reads: 1, send: "input" },
@@ -178,7 +180,7 @@ it.each([
 ])("checks an interrupt before its saved echo: $name", async (scenario) => {
   const chat = await acknowledged();
   const { host, change, settle, reads, savedHistory } = chat;
-  const { name, target, settings, from, send, rows = savedHistory.messages } = scenario;
+  const { name, target, settings, from, send, idle, rows = savedHistory.messages } = scenario;
   const unavailable = new Error("History unavailable");
   const history = Promise.withResolvers<unknown>();
   const branch = Promise.withResolvers<object>();
@@ -226,7 +228,8 @@ it.each([
   }
   const activeRunIds = "ids" in scenario ? scenario.ids : [runId];
   const activeLeafEntryId = rows.at(-1)?.["__openclaw"].id;
-  const sessionInfo = { ...savedHistory.sessionInfo, activeRunIds, activeLeafEntryId };
+  const done = idle && { hasActiveRun: false, activeRunIds: [], status: "done", lastRunId: idle };
+  const sessionInfo = { ...savedHistory.sessionInfo, activeRunIds, activeLeafEntryId, ...done };
   const result = { ...savedHistory, sessionInfo, messages: rows };
   if (settings) {
     const patch = Promise.withResolvers<Awaited<ReturnType<typeof host.sessions.patch>>>();
@@ -259,8 +262,11 @@ it.each([
     await flushChatQueueForEvent(host);
   }
   expect(reads()).toHaveLength(scenario.reads);
-  const interrupt = { queueMode: "interrupt", expectedLeafEntryId: send };
-  expect(sends()).toMatchObject([{ message: user.content }, ...(send ? [interrupt] : [])]);
+  const followUp = { expectedLeafEntryId: send, ...(idle ? {} : { queueMode: "interrupt" }) };
+  expect(sends()).toMatchObject([{ message: user.content }, ...(send ? [followUp] : [])]);
+  if (idle && send) {
+    expect(sends()[1]).not.toHaveProperty("queueMode");
+  }
 });
 
 const phases = [
