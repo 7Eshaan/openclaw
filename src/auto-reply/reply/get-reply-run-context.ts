@@ -792,20 +792,21 @@ export async function prepareReplyRunContext(params: RunPreparedReplyParams) {
               latest === raw ? (pages?.trim() ?? "") : (params.selectPreparedLinks?.(latest) ?? ""),
             );
             const replace = (prepared: string, includeContext = true) => {
-              let original = render(raw, originalOutputs, includeContext ? originalBlocks : []);
-              let body = render(latest, outputs, includeContext ? blocks : []);
               const text = normalizeInboundTextNewlines(prepared);
-              if (unchanged) {
+              if (unchanged || (includeContext && params.preparedCaption === null)) {
                 return text;
               }
-              if (
-                !text.startsWith(original) &&
-                includeContext &&
-                typeof params.directives.cleaned === "string"
-              ) {
-                original = render(params.directives.cleaned, originalOutputs, originalBlocks);
-                body = render(latest === raw ? params.directives.cleaned : latest);
-              }
+              const originalCaption = includeContext ? (params.preparedCaption ?? raw) : raw;
+              const original = render(
+                originalCaption,
+                originalOutputs,
+                includeContext ? originalBlocks : [],
+              );
+              const body = render(
+                includeContext && latest === raw ? originalCaption : latest,
+                outputs,
+                includeContext ? blocks : [],
+              );
               if (!text.startsWith(original)) {
                 return undefined;
               }

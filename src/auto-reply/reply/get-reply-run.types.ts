@@ -32,6 +32,7 @@ export type RunPreparedReplyParams = {
   commandAuthorized: boolean;
   command: ReturnType<typeof buildCommandContext>;
   commandSource?: string;
+  preparedCaption?: string | null;
   allowTextCommands: boolean;
   unavailableMediaIndexes?: ReadonlySet<number>;
   mediaUnderstandingContextBlocks?: AttachmentContextBlock[];

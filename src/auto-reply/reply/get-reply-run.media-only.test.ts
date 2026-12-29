@@ -1769,57 +1769,138 @@ describe("runPreparedReply media-only handling", () => {
     },
   );
 
-  it.each(["description", "notice", "valid-notice"] as const)(
-    "refreshes quote-owned generated context, not authored text: %s",
-    async (kind) => {
-      const key = `generated-${kind}`;
-      const quote = quoteProjection(key);
-      const raw = kind === "description" ? authoredPhotoText : `/think high ${authoredPhotoText}`;
-      const input = await derivedPhoto(kind === "description" ? "description" : "notice", raw);
-      let overrides: Partial<ReplyRunParams> = {};
-      if (kind !== "description") {
-        const { routeReplyDirectivesForTest } =
-          await import("./get-reply-directives-routing.test-support.js");
-        const { buildTestCtx } = await import("./test-ctx.js");
-        const ctx = buildTestCtx({
-          ...input.ctx,
-          CommandAuthorized: true,
-          Provider: "whatsapp",
-          Surface: "whatsapp",
-        });
-        const sessionCtx = { ...ctx };
-        const routed = await routeReplyDirectivesForTest(ctx, { sessionCtx });
-        const levels = await routed.resolveModelLevels();
+  it.each([
+    "description",
+    "notice",
+    "valid-notice",
+    "help-notice",
+    "help-edited",
+    "skill-notice",
+  ] as const)("refreshes quote-owned generated context, not authored text: %s", async (kind) => {
+    const key = `generated-${kind}`;
+    const quote = quoteProjection(key);
+    const isHelp = kind === "help-notice" || kind === "help-edited";
+    const prefix =
+      kind === "description"
+        ? ""
+        : isHelp
+          ? "/help "
+          : kind === "skill-notice"
+            ? "/skill preserve_note "
+            : "/think high ";
+    let editedCaption: string | undefined;
+    const raw = prefix + authoredPhotoText;
+    const input = await derivedPhoto(kind === "description" ? "description" : "notice", raw);
+    let overrides: Partial<ReplyRunParams> = {};
+    if (kind !== "description") {
+      const { routeReplyDirectivesForTest } =
+        await import("./get-reply-directives-routing.test-support.js");
+      const { buildTestCtx } = await import("./test-ctx.js");
+      const ctx = buildTestCtx({
+        ...input.ctx,
+        CommandAuthorized: true,
+        Provider: "whatsapp",
+        Surface: "whatsapp",
+      });
+      const sessionCtx = { ...ctx };
+      const routed = await routeReplyDirectivesForTest(ctx, { sessionCtx });
+      const levels = await routed.resolveModelLevels();
+      if (isHelp) {
+        expect(routed.inlineCommand).toBe("/help");
+      } else if (kind !== "skill-notice") {
         expect(routed.directives).toMatchObject({ hasThinkDirective: true, thinkLevel: "high" });
-        Object.assign(input.sessionCtx, sessionCtx);
-        overrides = {
-          directives: routed.directives,
-          resolvedThinkLevel: levels.resolvedThinkLevel,
-        };
       }
-      const source = await preparePhoto(key, quote.pending, input, overrides);
-      if (kind !== "valid-notice") {
-        quote.withdraw();
+      Object.assign(input.sessionCtx, sessionCtx);
+      overrides = {
+        directives: routed.directives,
+        preparedCaption: routed.preparedCaption,
+        resolvedThinkLevel: levels.resolvedThinkLevel,
+        ...(kind === "help-edited"
+          ? {
+              opts: {
+                turnAdoptionLifecycle: {
+                  admission: "exclusive" as const,
+                  onAdopted: () => {},
+                  readQueuedEdit: async () => editedCaption,
+                },
+              },
+            }
+          : {}),
+      };
+      if (kind === "skill-notice") {
+        const { createHandleInlineActionsInput } =
+          await import("./get-reply-inline-actions.input.test-support.js");
+        const { handleInlineActions } = await import("./get-reply-inline-actions.js");
+        const commands = await import("./commands-core.js");
+        const handleCommands = vi
+          .spyOn(commands, "handleCommands")
+          .mockResolvedValue({ shouldContinue: true });
+        try {
+          const actions = await handleInlineActions(
+            createHandleInlineActionsInput({
+              ctx,
+              typing: baseParams().typing,
+              cleanedBody: routed.cleanedBody,
+              command: routed.command,
+              overrides: {
+                cfg: { commands: { text: true } },
+                allowTextCommands: true,
+                directives: routed.directives,
+                preparedCaption: routed.preparedCaption,
+                skillCommands: [
+                  {
+                    name: "preserve_note",
+                    skillName: "preserve-note",
+                    description: "Preserve authored note",
+                    promptTemplate: `/skill preserve_note $ARGUMENTS\n\n${failedImageNote}`,
+                    bundleFormat: "claude",
+                  },
+                ],
+              },
+            }),
+          );
+          expect(actions.kind).toBe("continue");
+          if (actions.kind !== "continue") {
+            throw new Error("Expected the skill prompt to continue");
+          }
+          expect(ctx.agentText).toBe(`${raw}\n\n${failedImageNote}`);
+          overrides.preparedCaption = actions.preparedCaption;
+          Object.assign(input.ctx, ctx);
+          Object.assign(input.sessionCtx, ctx, { BodyStripped: ctx.agentText });
+        } finally {
+          handleCommands.mockRestore();
+        }
       }
-      const { submitted, recorded } = await submitPhotos(key, [source]);
-      expect(submitted.prompt).toContain(authoredPhotoText);
-      expect(submitted.prompt).not.toContain("WITHDRAWN_DETAIL");
-      expect(submitted.prompt.split(failedImageNote)).toHaveLength(kind === "valid-notice" ? 3 : 2);
-      expect(recorded?.content).toBe(raw);
-      if (kind !== "description") {
-        expect(submitted.prompt).not.toContain("/think high");
-        expect(submitted.run.thinkLevel).toBe("high");
-      }
-      if (kind !== "valid-notice") {
-        expect(
-          JSON.stringify({ submitted: submitted.media, prompt: submitted.prompt, recorded }),
-        ).not.toContain("quoted.png");
-        expect(submitted.images ?? []).toEqual([]);
-      } else {
-        expect(submitted.images).toEqual([quoteImage]);
-      }
-    },
-  );
+    }
+    const source = await preparePhoto(key, quote.pending, input, overrides);
+    if (kind === "help-edited") {
+      editedCaption = `Keep new /help text literally. ${authoredPhotoText}`;
+    }
+    if (kind !== "valid-notice") {
+      quote.withdraw();
+    }
+    const { submitted, recorded } = await submitPhotos(key, [source]);
+    expect(submitted.prompt).toContain(editedCaption ?? authoredPhotoText);
+    expect(submitted.prompt).not.toContain("WITHDRAWN_DETAIL");
+    expect(submitted.prompt.split(failedImageNote)).toHaveLength(
+      kind === "valid-notice" || kind === "skill-notice" ? 3 : 2,
+    );
+    expect(recorded?.content).toBe(editedCaption ?? raw);
+    if (kind === "help-notice") {
+      expect(submitted.prompt).not.toContain("/help");
+    } else if (kind === "notice" || kind === "valid-notice") {
+      expect(submitted.prompt).not.toContain("/think high");
+      expect(submitted.run.thinkLevel).toBe("high");
+    }
+    if (kind !== "valid-notice") {
+      expect(
+        JSON.stringify({ submitted: submitted.media, prompt: submitted.prompt, recorded }),
+      ).not.toContain("quoted.png");
+      expect(submitted.images ?? []).toEqual([]);
+    } else {
+      expect(submitted.images).toEqual([quoteImage]);
+    }
+  });
 
   it("keeps the latest caption when steering declines before quote withdrawal", async () => {
     const key = "edited-photo-fallback";

@@ -1065,6 +1065,9 @@ async function resolveReplyFromConfig(
     const replyResult = await traceGetReplyPhase("reply.run_prepared_reply", () =>
       runPreparedReply({
         ...directiveResult.result,
+        ...(inlineActionResult.preparedCaption !== undefined
+          ? { preparedCaption: inlineActionResult.preparedCaption }
+          : {}),
         ...(selectPreparedLinks ? { selectPreparedLinks } : {}),
         ...(mediaUnderstandingContextBlocks ? { mediaUnderstandingContextBlocks } : {}),
         ...(unavailableMediaIndexes ? { unavailableMediaIndexes } : {}),

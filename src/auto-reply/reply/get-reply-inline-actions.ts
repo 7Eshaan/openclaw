@@ -92,6 +92,7 @@ type InlineActionResult =
   | {
       kind: "continue";
       directives: InlineDirectives;
+      preparedCaption?: string | null;
       abortedLastRun: boolean;
       queueModeOverride?: QueueMode;
       explicitSkillSelections?: ExplicitSkillSelection[];
@@ -121,6 +122,7 @@ export async function handleInlineActions(
     inlineStatusRequested: boolean;
     inlineCommand?: string;
     cleanedBody: string;
+    preparedCaption?: string | null;
     elevatedEnabled: boolean;
     elevatedAllowed: boolean;
     elevatedFailures: CommandDispatchParams["elevated"]["failures"];
@@ -178,6 +180,7 @@ export async function handleInlineActions(
 
   let directives = initialDirectives;
   let cleanedBody = initialCleanedBody;
+  let preparedCaption = params.preparedCaption;
   const updateAgentBody = (body: string) => {
     for (const target of [ctx, sessionCtx]) {
       target.Body = body;
@@ -186,6 +189,7 @@ export async function handleInlineActions(
     }
     sessionCtx.BodyStripped = body;
     cleanedBody = body;
+    preparedCaption = null;
   };
   let skillSelections: ExplicitSkillSelection[] | undefined;
   const targetSessionEntry = sessionStore?.[sessionKey] ?? sessionEntry;
@@ -584,6 +588,7 @@ export async function handleInlineActions(
   return {
     kind: "continue",
     directives,
+    ...(preparedCaption !== undefined ? { preparedCaption } : {}),
     abortedLastRun,
     ...(queueModeOverride ? { queueModeOverride } : {}),
     ...(skillSelections ? { explicitSkillSelections: skillSelections } : {}),

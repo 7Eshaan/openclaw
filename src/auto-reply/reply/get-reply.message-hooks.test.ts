@@ -427,15 +427,23 @@ describe("getReplyFromConfig message hooks", () => {
       Object.assign(params.ctx, bodyFields(enrichedBody), { BodyForCommands: enrichedBody });
       return { extractedFileImages: [extractedPdfPage], contextBlocks };
     });
-    mocks.resolveReplyDirectives.mockResolvedValueOnce(
-      continueReply(ctx, {
-        body: enrichedBody,
-        senderId: "webchat:user",
-        commandSource: "native",
-        senderIsOwner: true,
-        ...model,
-      }),
-    );
+    const routing = continueReply(ctx, {
+      body: enrichedBody,
+      senderId: "webchat:user",
+      commandSource: "native",
+      senderIsOwner: true,
+      ...model,
+    });
+    mocks.resolveReplyDirectives.mockResolvedValueOnce({
+      ...routing,
+      result: { ...routing.result, preparedCaption: "describe image" },
+    });
+    mocks.handleInlineActions.mockResolvedValueOnce({
+      kind: "continue",
+      directives: routing.result.directives,
+      abortedLastRun: false,
+      preparedCaption: null,
+    });
 
     await expect(
       reply(ctx, {
@@ -464,6 +472,7 @@ describe("getReplyFromConfig message hooks", () => {
       },
       opts: { extractedFileImages: [extractedPdfPage] },
       mediaUnderstandingContextBlocks: contextBlocks,
+      preparedCaption: null,
     });
     expect(stageMedia).not.toHaveBeenCalled();
   });
