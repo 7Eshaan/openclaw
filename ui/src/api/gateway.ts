@@ -774,8 +774,9 @@ export class GatewayBrowserClient {
     const dial = this.#inboundSilenceProbe ? WAKE_DIAL_TIMEOUT_MS : UNANSWERED_REQUEST_SILENCE_MS;
     const slept = wake && this.#checkSleepGap(now, false, epoch);
     void (wake && this.#replyParts && this.#firstReplyTimer && this.#armFirstReplyTimer());
-    const flowing = this.#replyParts?.receivingId() && elapsedMs(this.#lastPart, now) < 5_000;
-    if (!flowing && this.#firstReplyTimer === undefined && this.#awaitingReply.size) {
+    const oldest = this.#firstReplyTimer === undefined && this.#awaitingReply.keys().next().value;
+    const part = oldest === this.#replyParts?.receivingId() && this.#lastPart;
+    if (oldest && (!part || elapsedMs(part, now) >= UNANSWERED_REQUEST_SILENCE_MS)) {
       this.forceReconnect("gateway first reply timeout");
       return;
     }
@@ -862,8 +863,8 @@ export class GatewayBrowserClient {
           probe.expiresAfterMs = Math.max(Math.min(cap, 34_500 - gapMs), left + 1_000);
         }
       }
-      const slowIdle = idle && !rpc && this.#slow;
-      probe.confirmAfterMs = Math.min(slowIdle ? 1_000 : confirmAfterMs, probe.expiresAfterMs / 2);
+      const confirmation = idle && !rpc && this.#slow ? 1_000 : confirmAfterMs;
+      probe.confirmAfterMs = Math.min(confirmation, probe.expiresAfterMs / 2);
     }
     const hello = this.#connectionHello;
     void this.#client
@@ -902,7 +903,7 @@ export class GatewayBrowserClient {
   }
 
   #chatGrant(at?: WatchTime | "live", join = false) {
-    return [...this.#awaitingReply.entries()].find(([id, { chat, kind, window }]) => {
+    return [...this.#awaitingReply].find(([id, { chat, kind, window }]) => {
       const held = at === "live" ? kind === "send" || this.#slow : join && kind === "read";
       const matched = chat && (!at || chat === at || (held && elapsedMs(chat) < CHAT_WAIT_MS));
       return matched || (!at && window && this.#replyParts?.receivingId() === id);
@@ -1169,8 +1170,7 @@ export class GatewayBrowserClient {
             Object.assign(now, { chat: granted ? at : undefined, kind, window });
             window?.("start");
           } else if (typeof probe?.recovery === "number") {
-            probe.expiresAfterMs = probe.recovery;
-            probe.recovery = "reading";
+            Object.assign(probe, { expiresAfterMs: probe.recovery, recovery: "reading" });
           }
           this.#awaitingReply.set(requestId, now);
           if (this.#awaitingReply.size === 1) {

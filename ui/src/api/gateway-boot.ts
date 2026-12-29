@@ -15,7 +15,7 @@ const MAX_BOOT_BYTES = 2 * 1024 * 1024;
 const MAX_BOOT_WAIT_MS = 10_000;
 const boots = new WeakMap<GatewayBrowserClient, EarlyGateway>();
 type SubscriptionOptions = GatewaySessionMessageSubscriptionOptions;
-type ClaimScope = [(() => boolean)?, ((s: GatewaySessionMessageSubscription) => Promise<void>)?];
+type ClaimScope = [(() => boolean)?, ((run: () => Promise<void>) => Promise<void>)?];
 
 export class EarlyGateway {
   readonly client: GatewayBrowserClient;
@@ -30,6 +30,7 @@ export class EarlyGateway {
   private subscriptionRuntime:
     | typeof import("../lib/sessions/session-message-subscriptions.runtime.ts")
     | undefined;
+  private drop = (run: () => Promise<void>) => run();
   private readonly timeout: ReturnType<typeof setTimeout>;
 
   constructor(
@@ -138,6 +139,7 @@ export class EarlyGateway {
           })
           .acquire(this.sessionKey, {
             initialHistory: history,
+            releaseOnTimeout: (run) => this.drop(run),
             includeApprovals: canSubscribeSessionApprovals(hello, this.client.instanceId),
           });
       })
@@ -203,8 +205,7 @@ export class EarlyGateway {
     if (key !== this.sessionKey || options.agentId?.trim() || options.mode) {
       return null;
     }
-    const live = () =>
-      owns ? owns() && !options.signal?.aborted && location.href === this.location : this.active;
+    const live = () => (owns ? owns() && !options.signal?.aborted : this.active);
     const pending = this.subscription;
     this.subscription = undefined;
     if (!pending) {
@@ -214,6 +215,7 @@ export class EarlyGateway {
     const historyMatches = JSON.stringify(options.initialHistory) === JSON.stringify(this.history);
     const drain = () => this.drain();
     if (this.owner && owns && historyMatches && live()) {
+      this.drop = drop ?? this.drop;
       clearTimeout(this.timeout);
       options.signal?.addEventListener("abort", drain, { once: true });
     }
@@ -250,8 +252,8 @@ export class EarlyGateway {
     } finally {
       options.signal?.removeEventListener("abort", drain);
       this.drain();
-      const free = drop ?? this.subscriptionRuntime?.releaseGatewaySessionMessageSubscription;
-      await release.reduce((done, handle) => done.then(() => free?.(handle)), Promise.resolve());
+      const free = this.subscriptionRuntime?.releaseGatewaySessionMessageSubscription;
+      await this.drop(() => release.reduce((p, s) => p.then(() => free?.(s)), Promise.resolve()));
     }
   }
 

@@ -117,6 +117,7 @@ export class GatewaySessionMessageSubscriptionCoordinator {
     key: string,
     options: GatewaySessionMessageSubscriptionOptions & {
       retainFailedCleanup?: (retry: () => Promise<void>) => () => void;
+      releaseOnTimeout?: (run: () => Promise<void>) => Promise<void>;
     } = {},
   ): Promise<GatewaySessionMessageSubscription> {
     const normalizedKey = key.trim();
@@ -199,7 +200,9 @@ export class GatewaySessionMessageSubscriptionCoordinator {
         entry.ready = includeApprovals
           ? this.#startApprovalRequest(entry, waiter, true)
           : this.#requestSubscribe(entry, { waiter });
-        const clean = (e: unknown) => e instanceof Expiry && e.requestSent && this.#release(entry);
+        const run = () => this.#release(entry);
+        const clean = (e: unknown) =>
+          e instanceof Expiry && e.requestSent && (options.releaseOnTimeout?.(run) ?? run());
         void entry.ready.catch<void | false>(waiter.initialHistory && clean).catch(() => {});
       }
       const result = await this.#acquireCapability(entry, waiter);
