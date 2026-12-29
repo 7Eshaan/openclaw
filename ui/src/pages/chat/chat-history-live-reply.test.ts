@@ -19,10 +19,17 @@ const target = { sessionKey, currentSessionId: sessionId, requestHandlers: {} };
 const row = { key: sessionKey, sessionId, kind: "direct", hasActiveRun: false };
 const earlier = { role: "assistant", content: "Earlier", __openclaw: { id: "prior", seq: 1 } };
 const orders = ["prompt first", "start first", "stalled status", "missing final"];
-const scenarios = [...orders, "pre-ack", "post-ack"];
+const scenarios = [
+  ...orders,
+  "pre-ack",
+  "post-ack",
+  "late echo",
+  "late echo, stalled status",
+  "late echo, normal probe",
+];
 const methods = ["health.ping", "chat.send", "chat.history", "sessions.describe"];
 
-it.each(scenarios)("keeps live Chat connected after a slow acknowledgment: %s", async (order) => {
+it.each(scenarios)("keeps live Chat connected after acknowledgment: %s", async (order) => {
   vi.stubGlobal("window", document.defaultView);
   vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
   const client = createClient({ url: "ws://example.test", clientName: "openclaw-control-ui" });
@@ -43,6 +50,9 @@ it.each(scenarios)("keeps live Chat connected after a slow acknowledgment: %s", 
   const pendingInputs = { items: [], total: 0, queuedCount: 0 };
   const seed = { sessionId, messages: [earlier], deltaCursor: "first", pendingInputs };
   let history: unknown = { ...seed, sessionInfo: { ...row, activeLeafEntryId: "branch" } };
+  let status: unknown;
+  const normal = order === "late echo, normal probe";
+  let pendingDescribe: string | undefined;
   const sent = Promise.withResolvers<string>();
   const sends: unknown[] = [];
   const [reads, probes]: [number[], number[]] = [[], []];
@@ -51,10 +61,17 @@ it.each(scenarios)("keeps live Chat connected after a slow acknowledgment: %s", 
     const { id, method, params } = parseControlUiMockRequestFrame(data) ?? {};
     assert(typeof id === "string" && typeof method === "string");
     timings[method]?.push(performance.now());
-    const result = method === "chat.history" ? history : { key: sessionKey };
-    if (method === "chat.send" && sends.push(params) === 1) {
+    const result =
+      method === "chat.history"
+        ? history
+        : method === "sessions.describe"
+          ? status
+          : { key: sessionKey };
+    if (method === "sessions.describe" && normal) {
+      pendingDescribe = id;
+    } else if (method === "chat.send" && sends.push(params) === 1) {
       sent.resolve(id);
-    } else if (result && method !== "health.ping" && method !== "sessions.describe") {
+    } else if (result && method !== "health.ping") {
       queueMicrotask(() => reply(id, result));
     }
   });
@@ -72,13 +89,14 @@ it.each(scenarios)("keeps live Chat connected after a slow acknowledgment: %s", 
   const live = { sessionKey, sessionId, hasActiveRun: true, activeRunIds: [runId] };
   const early = order === "pre-ack";
   const late = order === "post-ack";
+  const lateEcho = order.startsWith("late echo");
   const staged = early || late;
   const change = (reason: string) => emit("sessions.changed", { ...live, reason });
   if (staged) {
     setTimeout(() => change("send"), early ? 20_925 : 17_675);
   }
-  await vi.advanceTimersByTimeAsync(early ? 20_940 : late ? 17_592 : 7_000);
-  reply(requestId, { status: "started", runId, ...(staged ? {} : { messageSeq: 2 }) });
+  await vi.advanceTimersByTimeAsync(early ? 20_940 : late ? 17_592 : normal ? 0 : 7_000);
+  reply(requestId, { status: "started", runId, ...(staged || lateEcho ? {} : { messageSeq: 2 }) });
   expect(await sending).toBe(true);
   const ack = performance.now();
   const at = (elapsed: number) => vi.advanceTimersByTimeAsync(ack + elapsed - performance.now());
@@ -88,14 +106,17 @@ it.each(scenarios)("keeps live Chat connected after a slow acknowledgment: %s", 
   const statusOnly = order === "stalled status";
   const echo = () =>
     emit("session.message", { ...live, messageId: "input", messageSeq: 2, message: user });
-  await at(2_300).then(sample);
-  if (!statusOnly && !late) {
+  await at(normal ? 0 : 2_300).then(sample);
+  if (!statusOnly && !late && !lateEcho) {
     const start = () => change("agent.run.started");
     const [first, second] = order === "start first" || early ? [start, echo] : [echo, start];
     await at(4_800).then(first);
     await at(4_810).then(second);
   }
-  await at(7_300);
+  await at(normal ? 30_000 : 7_300);
+  if (order === "late echo") {
+    status = { session: { ...row, ...live, status: "running" } };
+  }
   const checking = sample();
   if (statusOnly) {
     await at(8_300);
@@ -106,7 +127,34 @@ it.each(scenarios)("keeps live Chat connected after a slow acknowledgment: %s", 
   const messages = [earlier, user, answer];
   const sessionInfo = { ...row, activeLeafEntryId: "tip", status: "done", lastRunId: runId };
   const completed = { sessionId, messages, sessionInfo, deltaCursor: "done" };
-  if (order === "missing final") {
+  if (normal) {
+    await at(33_000).then(echo);
+    expect(host.chatDisplayedLeafEntryId).toBe("input");
+    await at(35_000).then(sample);
+    expect(probes).toEqual([ack + 30_000]);
+    await at(50_000);
+    assert(pendingDescribe);
+    history = completed;
+    reply(pendingDescribe, { session: sessionInfo });
+    await checking;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ws.lastClose).toBeNull();
+    expect({ reads, probes }).toEqual({ reads: [ack + 50_000], probes: [ack + 30_000] });
+  } else if (lateEcho) {
+    await at(25_000).then(echo);
+    await at(27_300).then(sample);
+    expect(host.chatDisplayedLeafEntryId).toBe("input");
+    history = completed;
+    status = { session: sessionInfo };
+    await Promise.all([at(32_300), checking]);
+    await sample();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ws.lastClose).toBeNull();
+    expect({ reads, probes }).toEqual({
+      reads: [ack + 32_300],
+      probes: [ack + 7_300, ack + 32_300],
+    });
+  } else if (order === "missing final") {
     await at(37_299);
     expect({ reads, probes }).toEqual({ reads: [], probes: [ack + 7_300] });
     history = completed;
@@ -132,7 +180,7 @@ it.each(scenarios)("keeps live Chat connected after a slow acknowledgment: %s", 
   if (statusOnly) {
     await at(68_300);
     expect(ws.lastClose).toEqual({ code: 4000, reason: "gateway first reply timeout" });
-  } else if (order !== "missing final") {
+  } else if (order !== "missing final" && !lateEcho) {
     await handleSendChat(host, "And tomorrow?");
     const next = { message: "And tomorrow?", expectedLeafEntryId: "tip" };
     expect(sends).toMatchObject([{ message: "Where?" }, next]);

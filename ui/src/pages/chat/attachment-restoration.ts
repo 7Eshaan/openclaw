@@ -6,6 +6,10 @@ import { generateUUID } from "../../lib/uuid.ts";
 
 const RESTORED_ATTACHMENT_BASE64 = /^[A-Za-z0-9+/]+={0,2}$/u;
 
+export function isRestoredAttachmentData(value: string) {
+  return RESTORED_ATTACHMENT_BASE64.test(value);
+}
+
 export function restoreRecordingIntent(
   type: unknown,
   mimeType: string,
@@ -30,7 +34,7 @@ export function restoreChatApiAttachments(attachments?: readonly unknown[]): Cha
     if (
       (mimeType !== HEADERLESS_CSV_MIME_TYPE &&
         !/^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/i.test(mimeType)) ||
-      !RESTORED_ATTACHMENT_BASE64.test(content)
+      !isRestoredAttachmentData(content)
     ) {
       return [];
     }

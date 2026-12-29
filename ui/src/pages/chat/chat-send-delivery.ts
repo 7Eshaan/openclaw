@@ -75,13 +75,6 @@ export async function sendQueuedChatMessage(
   if (reviewed && !onRetryRoute()) {
     return "pending";
   }
-  if (queued.interruptPrompt && !queued.sendAttempts && !options?.refreshTarget && !reviewed) {
-    const refreshTarget = captureInterruptTarget(host, queued);
-    if (!onRetryRoute() || !refreshTarget) {
-      return "pending";
-    }
-    options = { ...options, refreshTarget, queueModePendingHistory: true };
-  }
   // The dispatch guard is boolean; carry its failed write back through the async delivery result.
   let preparationFailure: "storage-failed" | "pending" | undefined;
   const rejectionState = queuedChatRejectionState(queued);
@@ -102,9 +95,52 @@ export async function sendQueuedChatMessage(
     );
     return false;
   };
-  const retryOwnerIsCurrent = () => {
+  if (
+    queued.interruptPrompt &&
+    !queued.sendAttempts &&
+    !reviewed &&
+    !options?.verifyBackgroundRetry
+  ) {
+    const captured = options?.refreshTarget ?? captureInterruptTarget(host, queued);
+    if (!onRetryRoute() || !captured?.interrupt) {
+      return "pending";
+    }
+    const runtime = await import("./chat-outbox-readiness.ts").catch((error: unknown) => ({
+      error,
+    }));
+    const current = readQueuedMessageById(host, id);
+    if (
+      !connectionIsCurrent() ||
+      !onRetryRoute() ||
+      !current ||
+      !sameQueuedDeliveryVersion(current, queued) ||
+      isQueuedMessageBeingEdited(host, id)
+    ) {
+      return "pending";
+    }
+    if ("error" in runtime) {
+      failPreparation(formatUiError(runtime.error));
+      return preparationFailure ?? "failed";
+    }
+    options = {
+      ...options,
+      refreshTarget: runtime.bindInterruptTarget(host, captured, queued.interruptPrompt),
+      queueModePendingHistory: true,
+    };
+  }
+  const retryOwnerIsCurrent = (beforeHistory = false) => {
     const refresh = options?.refreshTarget;
-    if (refresh && !host.chatLoading && resolveChatRefreshSendLeaf(host, refresh) === undefined) {
+    const awaitingPrompt =
+      beforeHistory &&
+      refresh?.prepareInterrupt &&
+      !refresh.refreshing &&
+      host.chatHistoryPagination?.hasMore;
+    if (
+      refresh &&
+      !awaitingPrompt &&
+      !host.chatLoading &&
+      resolveChatRefreshSendLeaf(host, refresh) === undefined
+    ) {
       const current = readQueuedMessageById(host, id);
       if (
         !host.connected ||
@@ -138,7 +174,7 @@ export async function sendQueuedChatMessage(
       (!options.retryAbortedAttempt && failPreparation(INTERRUPTED_SETTINGS_WAIT_ERROR))
     );
   };
-  if (!reviewed && !retryOwnerIsCurrent()) {
+  if (!reviewed && !retryOwnerIsCurrent(true)) {
     return preparationFailure ?? "failed";
   }
   let expectedLeafEntryId = resolveQueuedChatLeaf(host, queued, options);

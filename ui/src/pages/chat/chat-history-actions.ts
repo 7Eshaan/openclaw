@@ -1,4 +1,4 @@
-import { estimateBase64DecodedBytes, isValidBase64 } from "@openclaw/media-core/base64";
+import { estimateBase64DecodedBytes } from "@openclaw/media-core/base64";
 import {
   isNativeAudioMime,
   MAX_AUDIO_BYTES,
@@ -17,7 +17,7 @@ import {
   visibleSessionMatches,
 } from "../../lib/sessions/navigation.ts";
 import { generateAttachmentId, releaseChatAttachmentPayloads } from "./attachment-payload-store.ts";
-import { restoreRecordingIntent } from "./attachment-restoration.ts";
+import { isRestoredAttachmentData, restoreRecordingIntent } from "./attachment-restoration.ts";
 import { requestChatAbort } from "./chat-abort-request.ts";
 import { captureChatConnectionOwner } from "./chat-connection-owner.ts";
 import { refreshChatBranches } from "./chat-history-branches.ts";
@@ -163,7 +163,8 @@ export function restoreChatEditorDraft(
     if (
       !RESTORED_ATTACHMENT_MIME.test(mimeType) ||
       estimateBase64DecodedBytes(data) > limit ||
-      !isValidBase64(data)
+      data.length % 4 !== 0 ||
+      !isRestoredAttachmentData(data)
     ) {
       incomplete = true;
       continue;

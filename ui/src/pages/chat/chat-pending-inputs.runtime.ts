@@ -152,6 +152,8 @@ function awaitsCancellationRow(item: ChatPendingInputsPage["items"][number]) {
   return item.state === "queued" || isReceiptOnlyCancellation(item);
 }
 
+const pageSettlements = new WeakMap<ChatPendingInputsPage, ChatInputReceipts>();
+
 export function preparePartialInputs<Response extends ChatHistoryResult | ChatHistoryDeltaResult>(
   state: ChatState,
   {
@@ -187,12 +189,33 @@ export function preparePartialInputs<Response extends ChatHistoryResult | ChatHi
       if (!owned()) {
         return;
       }
+      if (commit && view) {
+        view.windowReceipts = state.chatHistoryPagination?.hasMore ? receipts : undefined;
+      }
       const current = issued();
       let page = result.pendingInputs;
       if (page) {
         const observed = observePendingInputs({ receipts: confirmed });
         observeRevokedInputs(view, observed);
         page = settlePendingPage(observed, page, undefined).pending;
+      }
+      if (commit === "foreground" && view?.before !== undefined && !view.request && page) {
+        for (const { runId, id, state: status } of page.items) {
+          if (
+            runId &&
+            status === "queued" &&
+            ids.includes(runId) &&
+            result.inputReceipts?.some(
+              (receipt) =>
+                receipt.runId === runId && receipt.state === "pending" && !receipt.cancelled,
+            ) &&
+            !pageSettlements.get(view.page)?.some((receipt) => receipt.runId === runId) &&
+            !view.page.items.some((row) => row.runId === runId && row.state === "cancelled") &&
+            !view.dismissed?.has(id)
+          ) {
+            (view.stagedInputs ??= new Map()).set(runId, id);
+          }
+        }
       }
       const reader = current ? view?.request : undefined;
       const settleHeld = reader || (!current && sameSelection());
@@ -563,7 +586,12 @@ export async function fetchPendingInputPage(
       return;
     }
     const { receipts } = update;
-    const page = reconcilePendingInputPage(state, update.page, receipts, inputRunIds);
+    const { page, stagedInputs } = reconcilePendingInputPage(
+      state,
+      update.page,
+      receipts,
+      inputRunIds,
+    );
     if (view.queuedInputs === queuedAtRequest) {
       const queuedInputs = reconcileQueuedInputs(
         state,
@@ -578,13 +606,21 @@ export async function fetchPendingInputPage(
       if (request.kind === "discovery" || request.before === undefined) {
         view.queueBefore = page.nextBefore;
       }
+      if (request.before === undefined) {
+        view.stagedInputs = stagedInputs;
+      }
       if (request.kind === "refresh" && request.before === undefined) {
         request.accepted = { page, queuedInputs: view.queuedInputs };
       }
     }
     if (request.kind !== "discovery") {
+      if (request.before !== undefined) {
+        const settled = confirmedInputReceipts(receipts, inputRunIds);
+        if (settled?.length) {
+          pageSettlements.set(page, settled);
+        }
+      }
       view.page = page;
-      view.historyReceipts = receipts;
       view.before = request.before;
     }
     if (view.queuedInputs.length < view.queuedCount && view.queueBefore !== undefined) {
@@ -639,7 +675,7 @@ function settleOwnRevocations(
     mergePendingInputs(
       state,
       view,
-      reconcilePendingInputPage(state, { items, total: items.length }),
+      reconcilePendingInputPage(state, { items, total: items.length }).page,
     );
   }
 }

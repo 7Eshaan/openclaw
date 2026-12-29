@@ -97,6 +97,7 @@ export type ChatRefreshSendTarget = {
   leaf: string | null | undefined;
   refreshing: boolean;
   interrupt?: () => string | null | undefined;
+  prepareInterrupt?: () => Promise<void> | undefined;
 };
 
 type ChatHistoryPaneRequests = {

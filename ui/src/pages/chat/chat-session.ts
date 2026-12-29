@@ -1,6 +1,7 @@
 import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
 import { splitTrailingAuthProfile } from "../../../../src/agents/model-ref-profile.js";
 import { normalizeThinkLevel } from "../../../../src/auto-reply/thinking.shared.js";
+import { GatewayRequestError } from "../../api/gateway-connect-errors.ts";
 import type {
   CyberAccessProgram,
   GatewaySessionRow,
@@ -27,6 +28,7 @@ import {
   isSessionRuntimePinned,
   resolveModelRuntimeEntry,
 } from "../../lib/model-runtime-choice.ts";
+import { isAgentRuntimeRestrictionErrorDetails } from "../../lib/protocol-validators.generated/session-input.js";
 import { readSessionMethodScopeAccess } from "../../lib/session-method-access.ts";
 import type {
   SessionCapability,
@@ -518,21 +520,31 @@ export async function switchChatModel(
         onAccepted: releasePicker,
       });
       return patched !== null;
-    } catch (err) {
+    } catch (error) {
       if (!ownsSelection()) {
         return false;
       }
-      try {
-        const { recoverChatModelSwitch } = await retryControlUiImport(
-          () => import("./chat-model-recovery.runtime.ts"),
-        );
-        return await recoverChatModelSwitch(host, err, targetSessionKey, patch, selection);
-      } catch (error) {
-        if (ownsSelection()) {
-          setChatError(host, formatChatSettingError("chat.settingErrors.model", error));
+      let failure = error;
+      if (
+        error instanceof GatewayRequestError &&
+        isAgentRuntimeRestrictionErrorDetails(error.details)
+      ) {
+        try {
+          const { recoverModelChange } = await retryControlUiImport(
+            () => import("./chat-native-runtime-recovery.ts"),
+          );
+          if (!ownsSelection()) {
+            return false;
+          }
+          return await recoverModelChange(host, error.details, targetSessionKey, patch, selection);
+        } catch (loadError) {
+          failure = loadError;
         }
-        return false;
       }
+      if (ownsSelection()) {
+        setChatError(host, formatChatSettingError("chat.settingErrors.model", failure));
+      }
+      return false;
     } finally {
       releasePicker();
     }

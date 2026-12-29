@@ -1,7 +1,7 @@
 /* @vitest-environment jsdom */
 
 import { GatewayProtocolRequestTimeoutError as Timeout } from "@openclaw/gateway-client/browser";
-import { expect, it, vi } from "vitest";
+import { assert, expect, it, onTestFinished, vi } from "vitest";
 import { GatewayRequestError } from "../../api/gateway-connect-errors.ts";
 import { listStoredChatOutboxes } from "../../lib/chat/outbox-store-projection.ts";
 import { sessionsResult } from "../../lib/sessions/session-capability.test-support.ts";
@@ -21,12 +21,18 @@ import {
 import { applyChatPendingInputs, loadChatPendingInputs } from "./chat-pending-inputs.ts";
 import { holdProviderReviewQueuedInputs } from "./chat-provider-review.ts";
 import { updateQueuedMessage } from "./chat-queue.ts";
-import { flushChatQueueForEvent, retryQueuedChatMessage } from "./chat-send-actions.ts";
+import {
+  flushChatQueueForEvent,
+  resumeChatQueue,
+  resumeStoredChatOutboxes,
+  retryQueuedChatMessage,
+} from "./chat-send-actions.ts";
 import { handleSendChat } from "./chat-send-submit.ts";
 import { chatQueueCleanupError as cleanupError } from "./chat-send-support.ts";
 import { patchChatSessionSettings } from "./chat-settings-patches.ts";
 import { handlePageGatewayEvent } from "./chat-state-events.test-support.ts";
 import { useChatSendBrowserFixture } from "./outbox-browser.test-support.ts";
+import { handleAbortChat } from "./run-lifecycle.ts";
 import { setChatHistoryCursor } from "./session-message-cache.ts";
 
 const runId = "train";
@@ -147,11 +153,44 @@ const siblingRow = { ...user, __openclaw: { id: "sibling", seq: 2 } };
 const descendant = { id: "descendant", seq: 3 };
 const unproven = [seed, user, { ...seed, __openclaw: descendant }];
 const child = [seed, user, { ...seed, __openclaw: { ...descendant, runId } }];
+const partial = {
+  role: "assistant",
+  content: [{ type: "text", text: "Take the" }],
+  stopReason: "stop",
+  openclawAbort: { aborted: true, origin: "rpc", runId },
+  __openclaw: { ...descendant, runId, idempotencyKey: runId + ":assistant" },
+};
+const aborted = {
+  idle: runId,
+  outcome: "killed",
+  reads: 1,
+  rows: [seed, user, partial],
+  send: "descendant",
+};
 const resultRow = { role: "toolResult", toolName: "read", toolCallId: "call", content: "Done" };
 const tool = [seed, user, { ...resultRow, __openclaw: { ...descendant, runId } }];
+const toolOnly = [
+  seed,
+  user,
+  {
+    role: "assistant",
+    stopReason: "toolUse",
+    content: [{ type: "toolCall", id: "read-1", name: "read", arguments: {} }],
+    __openclaw: { ...descendant, runId },
+  },
+];
 const silent = { idle: runId, receipt: { silentReplyRunId: runId }, reads: 1, send: "quiet" };
 const concurrent = { concurrent: true, before: settleOther, reads: 2, send: "input" };
 const replace = ({ host }: Chat) => Object.assign(host, { chatRunId: "replacement" });
+const away = ({ host }: Chat) =>
+  Object.assign(host, {
+    sessionKey: "agent:main:other",
+    currentSessionId: "other",
+    chatRunId: null,
+    chatStream: null,
+    chatDisplayedLeafEntryId: "other-leaf",
+    chatQueue: [],
+  });
 const remote = ({ change }: Chat) => change("branch-switch");
 const reject = (message: string) => new GatewayRequestError({ code: "UNAVAILABLE", message });
 const busy = reject("Branch switch is unavailable while the agent is working.");
@@ -162,9 +201,186 @@ it.each([
   { name: "unproven descendant", reads: 1, rows: unproven },
   { name: "same-run descendant", reads: 1, rows: child, send: "descendant" },
   { name: "completed run", idle: runId, reads: 1, rows: child, send: "descendant" },
+  {
+    name: "completed while away",
+    idle: runId,
+    reads: 1,
+    rows: child,
+    before: away,
+    send: "descendant",
+  },
+  {
+    name: "saved prompt outside page",
+    idle: runId,
+    reads: 1,
+    rows: child.slice(2),
+    before: away,
+    lookup: true,
+    send: "descendant",
+  },
+  {
+    name: "sibling prompt outside page",
+    idle: runId,
+    reads: 1,
+    rows: child.slice(2),
+    before: away,
+    lookup: false,
+  },
+  {
+    name: "returned during verification",
+    idle: runId,
+    reads: 1,
+    rows: child,
+    before: away,
+    returning: true,
+    send: "descendant",
+  },
+  {
+    name: "returned on sibling branch",
+    idle: runId,
+    reads: 1,
+    rows: [seed, siblingRow],
+    before: away,
+    returning: true,
+  },
+  {
+    name: "tool call without a finished answer",
+    idle: runId,
+    reads: 1,
+    rows: toolOnly,
+    before: away,
+  },
+  { name: "live tool call while away", reads: 1, rows: toolOnly, before: away, send: "descendant" },
+  { name: "silent while away", ...silent, before: away },
+  {
+    name: "silent completion on an older page while away",
+    ...silent,
+    before: away,
+    rows: tool.slice(2),
+    lookup: true,
+  },
+  {
+    name: "silent completion on an older page after reconnect",
+    ...silent,
+    before: reconnect,
+    rows: tool.slice(2),
+    lookup: true,
+  },
+  {
+    name: "silent completion with a missing prompt after reconnect",
+    ...silent,
+    before: reconnect,
+    rows: tool.slice(2),
+    lookup: false,
+    send: undefined,
+  },
+  {
+    name: "tool-only page without a silent receipt",
+    idle: runId,
+    reads: 1,
+    rows: tool.slice(2),
+    before: away,
+  },
+  { name: "replaced while away", reads: 1, before: away, ids: ["replacement"] },
   { name: "silent completion", ...silent },
   { name: "silent completion after tool", ...silent, rows: tool },
   { name: "no silent receipt", idle: runId, reads: 1 },
+  { name: "failed before the reply", idle: runId, outcome: "failed", reads: 1, send: "input" },
+  {
+    name: "timed out before the reply while away",
+    idle: runId,
+    outcome: "timeout",
+    before: away,
+    reads: 1,
+    send: "input",
+  },
+  { name: "stopped by another client", idle: runId, outcome: "killed", reads: 1, send: "input" },
+  {
+    name: "compact answer in current chat",
+    idle: runId,
+    reads: 1,
+    rows: child.slice(2),
+    lookup: true,
+    send: "descendant",
+  },
+  {
+    name: "compact answer during input paging",
+    idle: runId,
+    reads: 3,
+    rows: child.slice(2),
+    lookup: true,
+    paging: true,
+    send: "descendant",
+  },
+  {
+    name: "silent answer during input paging",
+    ...silent,
+    reads: 3,
+    rows: tool.slice(2),
+    lookup: true,
+    paging: true,
+  },
+  {
+    name: "missing prompt during input paging",
+    idle: runId,
+    reads: 3,
+    rows: child.slice(2),
+    lookup: false,
+    paging: true,
+  },
+  { name: "stopped after partial text", ...aborted },
+  { name: "partial text while away", ...aborted, before: away, rows: [partial], lookup: true },
+  {
+    name: "partial text after reconnect",
+    ...aborted,
+    before: reconnect,
+    rows: [partial],
+    lookup: true,
+  },
+  { name: "partial text paused by Stop", ...aborted, pause: true },
+  {
+    name: "unverified partial prompt",
+    ...aborted,
+    before: away,
+    rows: [partial],
+    lookup: false,
+    send: undefined,
+  },
+  {
+    name: "stopped on sibling branch",
+    ...aborted,
+    rows: [seed, siblingRow, partial],
+    send: undefined,
+  },
+  { name: "partial on a completed run", ...aborted, outcome: "done", send: undefined },
+  {
+    name: "partial from another run",
+    ...aborted,
+    rows: [seed, user, { ...partial, openclawAbort: { ...partial.openclawAbort, runId: "other" } }],
+    send: undefined,
+  },
+  {
+    name: "stop without visible text",
+    ...aborted,
+    rows: [seed, user, { ...partial, content: [] }],
+    send: undefined,
+  },
+  {
+    name: "paused locally until Resume",
+    idle: runId,
+    outcome: "killed",
+    pause: true,
+    reads: 1,
+    send: "input",
+  },
+  {
+    name: "failure on a different branch",
+    idle: runId,
+    outcome: "failed",
+    reads: 1,
+    rows: [seed, siblingRow],
+  },
+  { name: "unconfirmed end", idle: runId, outcome: "running", reads: 1 },
   { name: "different completed run", idle: "other", reads: 1, rows: child },
   { name: "same-run tool result", reads: 1, rows: tool, send: "descendant" },
   { name: "branch switch", reads: 2, target: "selected" },
@@ -184,6 +400,41 @@ it.each([
   { name: "prior failed refresh", reads: 2, send: "input" },
   { name: "unrelated invalidation", reads: 2, send: "input", before: settleOther },
   { name: "connection changed", reads: 1, before: reconnect, send: "input" },
+  {
+    name: "completed before reconnect",
+    before: reconnect,
+    cleared: true,
+    idle: runId,
+    rows: child,
+    reads: 1,
+    send: "descendant",
+  },
+  {
+    name: "reconnected on a sibling branch",
+    before: reconnect,
+    cleared: true,
+    idle: runId,
+    rows: [seed, siblingRow],
+    reads: 1,
+  },
+  {
+    name: "saved prompt outside the restored page",
+    before: reconnect,
+    idle: runId,
+    rows: child.slice(2),
+    reads: 1,
+    lookup: true,
+    send: "descendant",
+  },
+  {
+    name: "missing prompt outside the restored page",
+    before: reconnect,
+    idle: runId,
+    rows: child.slice(2),
+    reads: 1,
+    lookup: false,
+  },
+  { name: "deleted on reconnect", reads: 1, before: reconnect, absent: true },
   { name: "replacement after reconnect", reads: 1, before: reconnect, ids: ["other"] },
   { name: "concurrent settlement: complete run IDs", ...concurrent },
   { name: "concurrent settlement: missing run IDs", ...concurrent, ids: undefined },
@@ -191,9 +442,17 @@ it.each([
   { name: "settings: unrelated refresh", settings: [settlement], reads: 2, send: "input" },
   { name: "settings: branch switch", settings: ["branch-switch"], reads: 2 },
 ])("checks an interrupt before its saved echo: $name", async (scenario) => {
-  const chat = await acknowledged();
+  const offscreen = scenario.before === away;
+  const chat = offscreen
+    ? await acknowledged({ messageSeq: undefined }, "prior")
+    : await acknowledged();
   const { host, change, settle, reads, savedHistory: base } = chat;
-  const { name, target, settings, from, send, idle, rows = base.messages, receipt } = scenario;
+  const { name, target, settings, from, send, idle, rows = base.messages } = scenario;
+  const receipt = "receipt" in scenario ? scenario.receipt : undefined;
+  const offscreenRead = scenario.returning && Promise.withResolvers<unknown>();
+  if (offscreenRead) {
+    onTestFinished(chatOutboxOwner(host).subscribe(host));
+  }
   const unavailable = new Error("History unavailable");
   const history = Promise.withResolvers<unknown>();
   const branch = Promise.withResolvers<object>();
@@ -201,10 +460,11 @@ it.each([
     "chat.history": history.promise,
     "sessions.branches.switch": branch.promise,
     "sessions.list": sessionsResult([]),
+    "chat.message.get": scenario.lookup ? { ok: true, message: user } : { ok: false },
   };
   host.request.mockImplementation(async (key) => rpc[key] ?? { runId: "next", status: "started" });
   const sends = () => requestCalls(host.request, "chat.send").map(([, params]) => params);
-  change("agent.run.started");
+  change(offscreen ? "send" : "agent.run.started");
   if (!("concurrent" in scenario) && !settings) {
     expect(reads()).toHaveLength(0);
     await settle();
@@ -239,11 +499,36 @@ it.each([
     await vi.dynamicImportSettled();
     expect(reads()).toHaveLength(2);
   }
+  if (scenario.paging) {
+    const older = { sessionId, pendingInputs: { items: [{ ...input, id: "older" }], total: 2 } };
+    rpc["chat.history"] = older;
+    await loadChatPendingInputs(host, 2);
+    expect(host.chatPendingInputs).toMatchObject({ before: 2, page: older.pendingInputs });
+  }
+  if (scenario.pause) {
+    await handleAbortChat(host, { scope: "session", preserveDraft: true });
+    expect(requestCalls(host.request, "sessions.abort")).toHaveLength(1);
+  }
   const activeRunIds = "ids" in scenario ? scenario.ids : [runId];
   const activeLeafEntryId = receipt ? "quiet" : rows.at(-1)?.["__openclaw"].id;
-  const done = idle && { hasActiveRun: false, activeRunIds: [], status: "done", lastRunId: idle };
+  const done = idle && {
+    hasActiveRun: false,
+    activeRunIds: [],
+    status: scenario.outcome ?? "done",
+    lastRunId: idle,
+  };
   const sessionInfo = { ...base.sessionInfo, activeRunIds, activeLeafEntryId, ...done, ...receipt };
-  const result = { ...base, sessionInfo, messages: rows };
+  const result = {
+    ...base,
+    sessionInfo,
+    messages: rows,
+    ...(scenario.lookup === undefined
+      ? {}
+      : {
+          hasMore: true,
+          inputReceipts: [{ runId, state: "consumed", consumedByEventId: "input" }],
+        }),
+  };
   history.resolve(name === "failed refresh" ? Promise.reject(unavailable) : result);
   if (settings) {
     const patch = Promise.withResolvers<Awaited<ReturnType<typeof host.sessions.patch>>>();
@@ -271,14 +556,114 @@ it.each([
     await flushChatQueueForEvent(host);
   }
   expect(reads()).toHaveLength(scenario.reads);
+  if (scenario.paging) {
+    expect(host.chatPendingInputs).toMatchObject({ before: 2, page: { items: [{ id: "older" }] } });
+    expect(
+      requestCalls(host.request, "chat.message.get").map(([, params]) => params),
+    ).toMatchObject([{ sessionKey, sessionId, messageId: "input", maxChars: 1 }]);
+  }
+  if (offscreen) {
+    const stored = () => listStoredChatOutboxes(host).flatMap((box) => box.queue);
+    expect(sends()).toHaveLength(1);
+    expect(stored()).toMatchObject([
+      { sendAttempts: 0, interruptPrompt: { runId, leaf: "prior" } },
+    ]);
+    if (offscreenRead) {
+      rpc["chat.history"] = offscreenRead.promise;
+    }
+    change(idle ? "agent.run.ended" : "agent.run.started", { activeRunIds, ...done });
+    await vi.dynamicImportSettled();
+    expect([host.sessionKey, host.chatDisplayedLeafEntryId, host.chatQueue]).toEqual([
+      "agent:main:other",
+      "other-leaf",
+      [],
+    ]);
+    expect(reads()[1]?.[1]).toMatchObject({ sessionKey });
+    if (offscreenRead) {
+      rpc["chat.history"] = result;
+      Object.assign(host, {
+        sessionKey,
+        currentSessionId: sessionId,
+        chatDisplayedLeafEntryId: "prior",
+      });
+      chatOutboxOwner(host).syncHost(host, { notify: false });
+      const resumed = resumeStoredChatOutboxes(host);
+      await loadChatHistory(host, { fresh: true, deferBranches: true });
+      change("agent.run.ended", { ...done });
+      await settle();
+      const foreground = flushChatQueueForEvent(host);
+      await vi.dynamicImportSettled();
+      expect([host.chatDisplayedLeafEntryId, sends().length]).toEqual([activeLeafEntryId, 1]);
+      useFakeClock();
+      offscreenRead.resolve(base);
+      await Promise.all([foreground, resumed]);
+      await vi.advanceTimersByTimeAsync(1);
+      await vi.dynamicImportSettled();
+      expect(reads()).toHaveLength(3);
+    }
+    const lookups = requestCalls(host.request, "chat.message.get");
+    expect(lookups).toHaveLength(scenario.lookup === undefined ? 0 : 1);
+    if (scenario.lookup !== undefined) {
+      expect(lookups[0]?.[1]).toMatchObject({ sessionKey, sessionId, messageId: "input" });
+    }
+    if (send) {
+      expect(sends()[1]).toMatchObject({ sessionKey, sessionId, message: "Change trains" });
+    }
+    expect(stored()).toMatchObject(send ? [] : [{ sendAttempts: 0, sendState: "failed" }]);
+  }
   if (scenario.before === reconnect) {
     const [row] = listStoredChatOutboxes(host).flatMap((outbox) => outbox.queue);
     expect([sends().length, row?.sendError]).toEqual([1, undefined]);
     expect(row).toMatchObject({ sendState: "waiting-idle", sendAttempts: 0, sendRunId: "next" });
     host.chatRunId = null;
+    if (scenario.cleared) {
+      assert(row);
+      const stored = updateQueuedMessage(host, row.id, (item) => ({
+        ...item,
+        queueMode: undefined,
+      }));
+      expect(stored).toMatchObject({ sendAttempts: 0, interruptPrompt: { runId } });
+      expect(stored?.queueMode).toBeUndefined();
+    }
+    if (scenario.absent) {
+      rpc["chat.history"] = { messages: [], pendingInputs: base.pendingInputs };
+    }
     await loadChatHistory(host, { fresh: true, deferBranches: true });
     await flushChatQueueForEvent(host);
     expect(reads()).toHaveLength(2);
+    if (scenario.lookup !== undefined) {
+      expect(reads()[1]?.[1]).toMatchObject({ inputRunIds: expect.arrayContaining([runId]) });
+      const lookups = requestCalls(host.request, "chat.message.get");
+      expect(lookups).toHaveLength(1);
+      expect(lookups[0]?.[1]).toMatchObject({
+        sessionKey,
+        sessionId,
+        messageId: "input",
+        maxChars: 1,
+      });
+    }
+    if ((scenario.cleared || scenario.lookup === false) && !send) {
+      expect(host.chatQueue).toMatchObject([{ sendAttempts: 0, sendState: "failed" }]);
+    }
+    if (scenario.absent) {
+      expect(host.currentSessionId).toBeNull();
+      expect(host.chatQueue).toMatchObject([
+        { text: "Change trains", sendState: "failed", sendAttempts: 0 },
+      ]);
+      let seq = 0;
+      vi.stubGlobal("crypto", { randomUUID: () => "later-" + ++seq });
+      await handleSendChat(host, "Take the bus", { followUpMode: "queue" });
+      expect(sends()).toMatchObject([{ message: user.content }, { message: "Take the bus" }]);
+      return;
+    }
+  }
+  if (scenario.pause) {
+    await flushChatQueueForEvent(host);
+    expect(sends()).toHaveLength(1);
+    expect(host.chatQueue).toMatchObject([{ sendAttempts: 0 }]);
+    resumeChatQueue(host);
+    await vi.dynamicImportSettled();
+    await flushChatQueueForEvent(host);
   }
   const followUp = { expectedLeafEntryId: send, ...(idle ? {} : { queueMode: "interrupt" }) };
   expect(sends()).toMatchObject([{ message: user.content }, ...(send ? [followUp] : [])]);
@@ -289,6 +674,13 @@ it.each([
 
 it.each([
   { name: "still pending", leaf: "prior", send: true },
+  { name: "reading older inputs", leaf: "prior", earlier: true, send: true },
+  { name: "consumed while reading older inputs", leaf: "prior", earlier: true, consumed: true },
+  { name: "paging during verification", leaf: "prior", earlier: "during", send: true },
+  { name: "cancelled during verification", leaf: "prior", earlier: "during", stopped: runId },
+  { name: "consumed during verification", leaf: "prior", earlier: "during", consumed: true },
+  { name: "cancelled on older page", leaf: "prior", earlier: "during", terminal: "cancelled" },
+  { name: "consumed on older page", leaf: "prior", earlier: "during", terminal: "consumed" },
   { name: "empty chat", leaf: null, send: true },
   { name: "another input", leaf: "prior", other: true },
   { name: "cancelled", leaf: "prior", cancelled: true },
@@ -308,6 +700,7 @@ it.each([
   const { host, change, reads, savedHistory } = await acknowledged({ messageSeq: undefined }, leaf);
   change("send");
   expect(reads()).toHaveLength(0);
+  assert(input.message && typeof input.message === "object");
   const staged = {
     ...input,
     message: { ...input.message, content: user.content },
@@ -326,7 +719,11 @@ it.each([
       activeRunIds: [replaced ? "next" : runId],
       activeLeafEntryId: moved ? "moved" : leaf,
     },
-    pendingInputs: { items: [staged], total: 1, queuedCount: 0 },
+    pendingInputs: {
+      items: [staged],
+      queuedCount: 0,
+      ...(scenario.earlier ? { total: 2, nextBefore: 2 } : { total: 1 }),
+    },
     inputReceipts: other
       ? []
       : [
@@ -336,24 +733,48 @@ it.each([
             : []),
         ],
   };
+  const earlier = { sessionId, pendingInputs: { items: [{ ...input, id: "older" }], total: 2 } };
+  if (scenario.earlier === true) {
+    host.request.mockResolvedValueOnce(earlier);
+    await loadChatPendingInputs(host, 2);
+  }
   const first = Promise.withResolvers<unknown>();
   host.request
     .mockResolvedValueOnce(first.promise)
-    .mockResolvedValue({ runId: "next", status: "started" });
+    .mockImplementation(async (method) =>
+      method === "chat.history" ? earlier : { runId: "next", status: "started" },
+    );
   const sending = handleSendChat(host, "Change trains", { followUpMode: "interrupt" });
   await vi.dynamicImportSettled();
+  if (scenario.earlier === "during") {
+    const settled =
+      scenario.terminal === "consumed"
+        ? { runId, state: "consumed", consumedByEventId: "input" }
+        : { runId, state: "pending", ...(scenario.terminal ? { cancelled: true } : {}) };
+    host.request.mockResolvedValueOnce({ ...earlier, inputReceipts: [settled] });
+    await loadChatPendingInputs(host, 2);
+    expect(host.chatPendingInputs).toMatchObject({ before: 2, page: earlier.pendingInputs });
+  }
   if (restore || refresh) {
     host.connectionEpoch++;
   }
   first.resolve(snapshot);
   await sending;
+  const olderRead = ["chat.history", { pendingBefore: 2 }];
+  const paging = scenario.earlier ? [olderRead] : [];
   expect(reads()).toMatchObject([
+    ...(scenario.earlier === true ? paging : []),
     [
       "chat.history",
       { cursor: "from-start", inputRunIds: expect.arrayContaining([runId]) },
       expect.anything(),
     ],
+    ...(scenario.earlier === "during" ? paging : []),
+    ...paging,
   ]);
+  if (scenario.earlier) {
+    expect(host.chatPendingInputs).toMatchObject({ before: 2, page: earlier.pendingInputs });
+  }
   if (restore || refresh) {
     const [row] = listStoredChatOutboxes(host).flatMap((outbox) => outbox.queue);
     expect(row).toMatchObject({ sendAttempts: 0, interruptPrompt: { runId, leaf } });

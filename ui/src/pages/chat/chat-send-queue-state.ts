@@ -7,6 +7,7 @@ import {
   hasValidQueuedRoutingSessionKey,
   sameQueuedDeliveryDestination,
 } from "../../lib/chat/outbox-store-codec.ts";
+import { formatUiError } from "../../lib/format-error.ts";
 import { visibleDeliverySessionMatches } from "../../lib/sessions/navigation.ts";
 import { captureChatConnectionOwner } from "./chat-connection-owner.ts";
 import {
@@ -28,7 +29,6 @@ import type {
   QueuedChatStorageMode,
 } from "./chat-outbox-drain.ts";
 import { chatOutboxOwner } from "./chat-outbox-owner.ts";
-import { getChatPendingInputs } from "./chat-pending-inputs.ts";
 import {
   chatProviderReviewRow,
   storedChatProviderReviewRow,
@@ -51,7 +51,6 @@ import {
   getPendingChatPickerPatch,
   getPendingStoredChatPickerPatch,
 } from "./chat-settings-patches.ts";
-import { getChatSessionProjection } from "./history-merge.ts";
 import { isQueuedMessageBeingEdited } from "./queued-message-edit.ts";
 import { hasDirectSessionRun, isChatBusy } from "./run-lifecycle.ts";
 
@@ -114,68 +113,13 @@ export function captureInterruptTarget(host: ChatHost, recovered?: ChatQueueItem
   const requests = chatHistoryRequests(host);
   const { acceptedHistory: history, branchEpoch } = requests;
   const prompt = recovered ? recovered.interruptPrompt : history?.acknowledgedPrompt;
-  if (!prompt || !history?.sessionId || !matchesChatSendTarget(host, history)) {
+  if (!prompt || history?.sessionId === undefined || !matchesChatSendTarget(host, history)) {
     return undefined;
   }
-  const { runId, messageSeq, leaf } = prompt;
-  const binding = { sessionId: history.sessionId, interruptPrompt: prompt };
+  const { leaf } = prompt;
+  const binding = { sessionId: history.sessionId ?? undefined, interruptPrompt: prompt };
   const moved = recovered && recovered.sessionId !== history.sessionId;
-  const interrupt = () => {
-    const currentBranch = !moved && requests.branchEpoch === branchEpoch;
-    if (!currentBranch || (!recovered && requests.acceptedHistory === history)) {
-      return currentBranch && host.chatRunId === runId ? leaf : undefined;
-    }
-    const session = getAcceptedChatHistorySession(host);
-    const { hasActiveRun, activeRunIds: ids, lastRunId } = session ?? {};
-    const live = (host.chatRunId ?? (recovered && ids?.[0])) === runId;
-    const only = ids?.length === 1 && ids[0] === runId;
-    const current = live
-      ? hasActiveRun === true && (!ids || only)
-      : hasActiveRun === false && lastRunId === runId && !ids?.length && !hasDirectSessionRun(host);
-    if (!current) {
-      return undefined;
-    }
-    if (
-      live &&
-      !messageSeq &&
-      only &&
-      session?.activeLeafEntryId === leaf &&
-      host.chatDisplayedLeafEntryId === leaf
-    ) {
-      const pending = getChatPendingInputs(host);
-      if (
-        pending &&
-        pending.before === undefined &&
-        !pending.ownOnly &&
-        !pending.error &&
-        !pending.historyReceipts?.some(
-          (receipt) =>
-            receipt.runId === runId && (receipt.state === "consumed" || receipt.cancelled),
-        ) &&
-        pending.page.items.some(
-          (input) =>
-            input.runId === runId && input.state === "queued" && !pending.cancelling?.has(input.id),
-        )
-      ) {
-        return leaf;
-      }
-    }
-    const { entries } = getChatSessionProjection(host);
-    const tail = entries.at(-1)?.identity;
-    const saved = (m: typeof tail) => m?.id && !m.isImported && m.runId === runId;
-    const input = entries.findLast(
-      ({ identity: m }) =>
-        m?.role === "user" &&
-        saved(m) &&
-        (messageSeq ? m.sequence === messageSeq : m.idempotencyKey === runId + ":user"),
-    )?.identity;
-    const reply = tail?.role === "assistant" || (live && tail?.role === "toolresult");
-    const child = reply && saved(tail) && (tail.sequence ?? 0) > (input?.sequence ?? 0);
-    const silent = !live && session?.status === "done" && session.silentReplyRunId === runId;
-    const valid = input?.sequence && ((live && tail === input) || silent || child);
-    const id = silent ? session.activeLeafEntryId : tail?.id;
-    return valid && id && id === host.chatDisplayedLeafEntryId ? id : undefined;
-  };
+  const interrupt = () => (!moved && requests.branchEpoch === branchEpoch ? leaf : undefined);
   const selected = recovered || leaf === host.chatDisplayedLeafEntryId;
   return selected ? { history, leaf, refreshing: !recovered, interrupt, binding } : undefined;
 }
@@ -238,17 +182,33 @@ export function waitForQueuedChatHistory(
             startup: isInitialChatHistoryUnavailable(host),
             deferBranches: true,
           }));
-  return loading.then((loaded) => {
+  const readCurrent = () => {
     const current = readQueuedMessageById(host, item.id);
-    if (
-      !connectionIsCurrent() ||
-      host.sessions !== sessions ||
-      !ownsTarget() ||
-      !current ||
-      !sameQueuedDeliveryVersion(current, item) ||
-      isQueuedMessageBeingEdited(host, item.id)
-    ) {
+    return connectionIsCurrent() &&
+      host.sessions === sessions &&
+      ownsTarget() &&
+      current &&
+      sameQueuedDeliveryVersion(current, item) &&
+      !isQueuedMessageBeingEdited(host, item.id)
+      ? current
+      : null;
+  };
+  return loading.then(async (loaded) => {
+    let current = readCurrent();
+    if (!current) {
       return null;
+    }
+    const lookup = loaded && target?.prepareInterrupt?.();
+    if (lookup) {
+      const error = await lookup.catch(formatUiError);
+      current = readCurrent();
+      if (!current) {
+        return null;
+      }
+      if (error) {
+        const write = deliveryStateWriter(host, options?.storageMode ?? "durable", item.id);
+        return write("failed", error) ? null : ("storage-failed" as const);
+      }
     }
     if (!loaded) {
       if (branchChange && interrupt && interrupt() !== undefined) {
@@ -269,8 +229,9 @@ export function waitForQueuedChatHistory(
     const session =
       settled.phase === "committed" ? settled.sessionInfo : getAcceptedChatHistorySession(host);
     const ready =
-      (!interrupt || resolveChatRefreshSendLeaf(host, target)) &&
+      (!interrupt || resolveChatRefreshSendLeaf(host, target) !== undefined) &&
       current.queueMode &&
+      !parkedChatQueueRows(host)?.has(current.id) &&
       current.sendState !== "failed" &&
       !current.sendAttempts &&
       session?.hasActiveRun === false &&
@@ -604,7 +565,7 @@ export async function settleDeliverySettings(
         checkRetry,
       );
     }
-    return deliver(current, verified.backgroundRetryLeaf);
+    return deliver(verified.item, verified.backgroundRetryLeaf);
   }
   return deliver(current);
 }

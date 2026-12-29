@@ -1,4 +1,7 @@
-import { DEFAULT_GATEWAY_REQUEST_TIMEOUT_MS } from "@openclaw/gateway-client/browser";
+import {
+  DEFAULT_GATEWAY_REQUEST_TIMEOUT_MS,
+  readSessionMessageIdentity,
+} from "@openclaw/gateway-client/browser";
 import type { ApplicationContext } from "../../app/context.ts";
 import { captureChatConnectionOwner } from "./chat-connection-owner.ts";
 import { chatHistoryRequests, getChatHistoryLoadState } from "./chat-history-state.ts";
@@ -16,6 +19,15 @@ export type QuietRunProbe = {
     readAfter: number;
   };
 };
+
+function isSavedPrompt(state: ChatPageHost, runId: string) {
+  const leaf = state.chatDisplayedLeafEntryId;
+  if (!leaf) {
+    return false;
+  }
+  const input = readSessionMessageIdentity(state.chatMessages.at(-1));
+  return input?.id === leaf && input.sendId === runId && !input.isImported;
+}
 
 export async function checkQuietRunHistory(
   probe: QuietRunProbe,
@@ -54,6 +66,14 @@ export async function checkQuietRunHistory(
     delete requests.delayedAck;
   }
   if (
+    !early &&
+    previous?.runId === runId &&
+    previous.leaf !== leaf &&
+    isSavedPrompt(state, runId)
+  ) {
+    previous.leaf = leaf;
+  }
+  if (
     previous?.runId !== runId ||
     previous.historyVersion !== historyVersion ||
     previous.streamLength !== streamLength ||
@@ -70,7 +90,7 @@ export async function checkQuietRunHistory(
     return;
   }
   delete requests.delayedAck;
-  const { sessionKey, client, currentSessionId, chatDisplayedLeafEntryId } = state;
+  const { sessionKey, client, currentSessionId } = state;
   const agentId = resolveChatAgentId(state);
   const ownsConnection = captureChatConnectionOwner(state);
   const timeoutMs = beforeDeadline ? normalDeadline - now : DEFAULT_GATEWAY_REQUEST_TIMEOUT_MS;
@@ -88,7 +108,10 @@ export async function checkQuietRunHistory(
     !ownsConnection() ||
     state.sessionKey !== sessionKey ||
     state.currentSessionId !== currentSessionId ||
-    state.chatDisplayedLeafEntryId !== chatDisplayedLeafEntryId ||
+    (state.chatDisplayedLeafEntryId !== leaf &&
+      (beforeDeadline ||
+        result?.session?.hasActiveRun !== false ||
+        !isSavedPrompt(state, runId))) ||
     resolveChatAgentId(state) !== agentId ||
     state.chatRunId !== runId ||
     state.chatRunStartup !== startup ||

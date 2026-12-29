@@ -203,7 +203,6 @@ function collectChatInputRunIds(state: ChatState): string[] {
       add(item.sendRunId);
     } else if (
       prompt &&
-      !prompt.messageSeq &&
       !item.sendAttempts &&
       (!state.currentSessionId || item.sessionId === state.currentSessionId)
     ) {
@@ -244,10 +243,22 @@ export function reconcilePendingInputPage(
   page: ChatPendingInputsPage | undefined,
   receipts?: ChatInputReceipts,
   queriedRunIds?: readonly string[],
-): ChatPendingInputsPage {
+) {
   const { page: displayPage, acceptedRunIds } = reconcileChatInputCustody(state, page, receipts);
   const stopped = new Set<string>();
-  const view = receipts?.length ? getChatPendingInputs(state) : undefined;
+  const view = getChatPendingInputs(state);
+  let stagedInputs: Map<string, string> | undefined;
+  for (const { runId, state: status, id } of displayPage.items) {
+    if (runId && status !== "queued") {
+      stopped.add(runId);
+    } else if (runId) {
+      (stagedInputs ??= new Map()).set(runId, id);
+    }
+  }
+  const forgetStaged = (runId: string) => {
+    stagedInputs?.delete(runId);
+    view?.stagedInputs?.delete(runId);
+  };
   for (const receipt of receipts ?? []) {
     if (receipt.state === "pending" && receipt.cancelled) {
       stopped.add(receipt.runId);
@@ -260,12 +271,8 @@ export function reconcilePendingInputPage(
         }
       }
     } else if (receipt.state === "consumed") {
+      forgetStaged(receipt.runId);
       view?.ownCancellationRuns?.delete(receipt.runId);
-    }
-  }
-  for (const input of displayPage.items) {
-    if (input.runId && input.state !== "queued") {
-      stopped.add(input.runId);
     }
   }
   for (const item of state.chatQueue) {
@@ -291,9 +298,10 @@ export function reconcilePendingInputPage(
     removeQueuedMessage(state, item.id);
   }
   if (stopped.size) {
+    stopped.forEach(forgetStaged);
     settleStoppedReconnectReply(state, stopped);
   }
-  return displayPage;
+  return { page: displayPage, stagedInputs };
 }
 
 function ownsPendingInputRequest(
@@ -359,7 +367,12 @@ export function applyChatPendingInputs(
     return;
   }
   const { receipts } = update;
-  const displayPage = reconcilePendingInputPage(state, update.page, receipts, ids);
+  const { page: displayPage, stagedInputs } = reconcilePendingInputPage(
+    state,
+    update.page,
+    receipts,
+    ids,
+  );
   if (view?.ownOnly) {
     view.ownOnly = undefined;
     view.request = undefined;
@@ -395,7 +408,8 @@ export function applyChatPendingInputs(
       });
     }
   }
-  view.historyReceipts = receipts;
+  view.stagedInputs = stagedInputs;
+  view.windowReceipts = state.chatHistoryPagination?.hasMore ? receipts : undefined;
   publishPendingInputs(state, view, options.queriedRunIds);
 }
 
