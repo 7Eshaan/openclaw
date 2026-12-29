@@ -88,6 +88,7 @@ vi.mock("openai/resources/responses/ws.js", () => ({
 
 import { configureAiTransportHost, getAiTransportHost } from "../host.js";
 import { makeProviderModel } from "../providers/provider-model.test-support.js";
+import { isPromptCachePrewarmRefusal } from "./anthropic-prewarm.js";
 import { createOpenAIResponsesTransportStreamFn } from "./openai-responses-client.js";
 import * as responsesContinuation from "./openai-responses-continuation.js";
 import type { OpenAIResponsesOptions } from "./openai-responses-contracts.js";
@@ -1220,6 +1221,19 @@ describe("native OpenAI Responses SSE continuation", () => {
     }
     const send = async () =>
       (await stream(requestModel, { messages, tools: [functionTool("lookup")] }, options)).result();
+    const reopens = [
+      "two checkpoints across tasks",
+      "completed",
+      "no deadline",
+      "fixed reply with nonterminal final item",
+      "fixed reply truncated",
+      "other turn",
+      "wrong yield result",
+      "unmarked yield",
+      "unknown custom",
+      "partial error",
+      "new input after yield",
+    ].includes(scenario);
     const succeeds = [
       "archived",
       "two checkpoints",
@@ -1239,7 +1253,7 @@ describe("native OpenAI Responses SSE continuation", () => {
       "fixed reply with overridden reasoning",
       "fixed reply followed by truncation",
     ].includes(scenario);
-    if (!succeeds) {
+    if (!succeeds && !reopens) {
       if (
         scenario === "fixed reply with final policy restoring reminder" ||
         scenario === "fixed reply with final policy moving activation" ||
@@ -1342,6 +1356,16 @@ describe("native OpenAI Responses SSE continuation", () => {
       ).toEqual(["call_one", "call_two"]);
       return;
     }
+    if (reopens) {
+      expect(
+        input.filter((item) => "type" in item && /_(update|deadline|reminder)$/.test(item.type)),
+      ).toEqual([input.at(-2)]);
+      expect(input.slice(-2)).toMatchObject([
+        { type: "configuration_update" },
+        { role: "user", content: [{ text: "continue" }] },
+      ]);
+      return;
+    }
     expect(
       input.filter(
         (item) =>
@@ -1356,6 +1380,294 @@ describe("native OpenAI Responses SSE continuation", () => {
       { type: "function_call", call_id: "call_one" },
     ]);
     expect(JSON.stringify(input)).not.toContain("call_original");
+  });
+
+  describe("compacted Persistent chat whose first kept reply lost its deadline", () => {
+    const requestModel: Model = { ...astra, id: "gpt-6.3-astra", reasoning: true };
+    const usage = {
+      input: 10,
+      output: 1,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 11,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    };
+    const deadline = {
+      type: "reasoning_deadline",
+      id: "rd_old",
+      deadline: "2026-12-08T14:00:00Z",
+      reason: "turn_start",
+    };
+    type StoredReply = AssistantMessage & { openclawResponsesInputReplay?: unknown };
+    const reply = (id: string, withDeadline = false): StoredReply => ({
+      role: "assistant",
+      responseId: id,
+      provider: requestModel.provider,
+      api: requestModel.api,
+      model: requestModel.id,
+      stopReason: "toolUse",
+      timestamp: 1,
+      usage,
+      content: [{ type: "toolCall", id: `call_${id}`, name: "lookup", arguments: {} }],
+      openclawResponsesInputReplay: {
+        timing: {
+          ...buildProviderReplayContext(requestModel, { sessionId: "session-1" }),
+          items: [
+            ...(withDeadline ? [deadline] : []),
+            {
+              type: "current_time_reminder",
+              id: `ctr_${id}`,
+              current_time: "2026-12-07T14:01:00Z",
+            },
+          ].map((item, index) => ({ index, item })),
+        },
+      },
+    });
+    const result = (id: string) => ({
+      role: "toolResult" as const,
+      toolName: "lookup",
+      toolCallId: `call_${id}`,
+      content: [{ type: "text" as const, text: "done" }],
+      timestamp: 2,
+      isError: false,
+    });
+    const failed: StoredReply = {
+      ...reply("failed"),
+      stopReason: "error",
+      content: [],
+      openclawResponsesInputReplay: undefined,
+    };
+    const card: StoredReply = {
+      ...failed,
+      provider: "openclaw",
+      model: "automation-result",
+      stopReason: "stop",
+      content: [{ type: "text", text: "Automation finished." }],
+    };
+    const approval = {
+      role: "custom" as const,
+      customType: "openclaw:shell-approval-outcome",
+      display: false,
+      content: "approved",
+      timestamp: 2,
+    };
+    type StoredMessage = Extract<SessionEntry, { type: "message" }>["message"];
+    const compactedBranch = (before: StoredMessage[], keptRows: StoredMessage[]) => {
+      const branch: SessionEntry[] = [];
+      const base = () => ({
+        id: String(branch.length),
+        parentId: branch.at(-1)?.id ?? null,
+        timestamp: "2026-12-07T14:01:00Z",
+      });
+      for (const message of [...before, ...keptRows, reply("kept")]) {
+        branch.push({ ...base(), type: "message", message });
+      }
+      const firstKeptEntryId = String(before.length);
+      branch.push({
+        ...base(),
+        type: "compaction",
+        firstKeptEntryId,
+        summary: "summary",
+        tokensBefore: 100,
+      });
+      return branch;
+    };
+    const open = (before: StoredMessage[], keptRows: StoredMessage[] = []) => {
+      const branch = compactedBranch(before, keptRows);
+      const stream = wrapStreamFnWithProviderPromptState({
+        streamFn: createOpenAIResponsesTransportStreamFn(),
+        state: {},
+        persistent: true,
+        readBranch: () => branch,
+        effectiveContextTokenBudget: 272_000,
+      });
+      return async (messages: Context["messages"], options: Parameters<typeof stream>[2] = {}) =>
+        (
+          await stream(
+            requestModel,
+            { messages, tools: [functionTool("lookup")] },
+            { apiKey: "synthetic-key", sessionId: "session-1", ...options },
+          )
+        ).result();
+    };
+    const kept = [userMessage("summary"), reply("kept"), result("kept")];
+    const controls = (input: unknown) => {
+      if (!Array.isArray(input)) {
+        throw new Error("Expected full history");
+      }
+      return input.flatMap((item, index) =>
+        /_(update|deadline|reminder)$/.test(item.type ?? "") ? [[index, item.id ?? item.type]] : [],
+      );
+    };
+
+    it.each<[string, StoredMessage[]]>([
+      ["automation card", [card]],
+      ["approval row", [approval]],
+      ["failed request", [failed]],
+    ])("keeps the original deadline past an OpenClaw row: %s", async (_name, rows) => {
+      sseState.outcomes.push(sdkUncitedCompletion("resp_next", "done"));
+      const answer = await open([reply("original", true), result("original"), ...rows])([
+        ...kept,
+        userMessage("continue"),
+      ]);
+      expect(answer.stopReason, answer.errorMessage).toBe("stop");
+      expect(controls(sseState.requests[0]?.input)).toEqual([
+        [1, "rd_old"],
+        [2, "ctr_kept"],
+      ]);
+    });
+
+    it.each<[string, StoredMessage, Context["messages"][number], number]>([
+      ["approval row", approval, userMessage("approved"), 2],
+      ["failed request", failed, failed, 1],
+    ])(
+      "keeps the original deadline when the kept history starts with: %s",
+      async (_name, row, shown, index) => {
+        sseState.outcomes.push(sdkUncitedCompletion("resp_next", "done"));
+        const answer = await open(
+          [reply("original", true), result("original")],
+          [row],
+        )([userMessage("summary"), shown, ...kept.slice(1), userMessage("continue")]);
+        expect(answer.stopReason, answer.errorMessage).toBe("stop");
+        expect(controls(sseState.requests[0]?.input)).toEqual([
+          [index, "rd_old"],
+          [index + 1, "ctr_kept"],
+        ]);
+      },
+    );
+
+    it.each<[string, StoredMessage[]]>([
+      [
+        "distant deadline",
+        [
+          reply("original", true),
+          result("original"),
+          userMessage("next"),
+          card,
+          userMessage("more"),
+        ],
+      ],
+      ["view without older rows", []],
+    ])("opens one new window at the new input and keeps it: %s", async (_name, before) => {
+      const fresh = { ...deadline, id: "rd_new" };
+      const later = [
+        { type: "current_time_reminder", id: "ctr_later", current_time: "2026-12-07T14:02:00Z" },
+        wireMessage("msg_later", "still here"),
+      ];
+      const call = { ...wireCall("fresh", "lookup"), status: "completed" };
+      sseState.outcomes.push(
+        sdkEvents(
+          outputItem("done", fresh, 0),
+          outputItem("added", { ...call, arguments: "" }, 1),
+          outputItem("done", call, 1),
+          completedResponse("resp_tool", [fresh, call], { store: false }),
+        ),
+        sdkUncitedCompletion("resp_done", "done"),
+        sdkEvents(
+          ...later.map((item, index) => outputItem("done", item, index)),
+          completedResponse("resp_later", later),
+        ),
+        sdkUncitedCompletion("resp_ping", "."),
+      );
+      const messages: Context["messages"] = [...kept, userMessage("background command finished")];
+      const send = open(before);
+      const first = await send(messages);
+      expect(first.stopReason, first.errorMessage).toBe("toolUse");
+      expect(controls(sseState.requests[0]?.input)).toEqual([[3, "configuration_update"]]);
+      const tool = first.content.find((item) => item.type === "toolCall");
+      messages.push(first, { ...result("fresh"), toolCallId: tool?.id ?? "" });
+      const second = await send(messages);
+      expect(second.stopReason, second.errorMessage).toBe("stop");
+      messages.push(second, userMessage("next question"));
+      const window = [
+        [3, "configuration_update"],
+        [5, "rd_new"],
+      ];
+      const third = await open(before)(messages);
+      expect(third.stopReason, third.errorMessage).toBe("stop");
+      const ping = await open(before)([...messages, third, userMessage(".")], {
+        cachePrewarm: true,
+      });
+      expect(ping.stopReason, ping.errorMessage).toBe("stop");
+      expect(sseState.requests).toHaveLength(4);
+      for (const request of sseState.requests.slice(1)) {
+        expect(controls(request.input).slice(0, 2)).toEqual(window);
+      }
+      expect(controls(sseState.requests[3]?.input).slice(2)).toEqual([
+        [expect.any(Number), "ctr_later"],
+      ]);
+    });
+
+    const fixedReply: StoredReply = {
+      ...failed,
+      stopReason: "stop",
+      content: [{ type: "text", text: "Fixed-effort reply." }],
+    };
+    it.each<[string, Context["messages"]]>([
+      ["lost deadline", [...kept, userMessage(".")]],
+      [
+        "lost deadline and background result",
+        [...kept, userMessage("Automation finished."), userMessage(".")],
+      ],
+      ["fixed-effort reply", [userMessage("question"), fixedReply, userMessage(".")]],
+      [
+        "fixed-effort reply and background result",
+        [
+          userMessage("question"),
+          fixedReply,
+          userMessage("Automation finished."),
+          userMessage("."),
+        ],
+      ],
+    ])("does not let a keep-warm ping open a window: %s", async (_name, messages) => {
+      const ping = await open([])(messages, { cachePrewarm: true });
+      expect(ping.stopReason).toBe("error");
+      expect(isPromptCachePrewarmRefusal(ping.errorMessage)).toBe(true);
+      expect(sseState.requests).toHaveLength(0);
+    });
+
+    it.each<[string, Context["messages"]]>([
+      ["tool continuation", kept],
+      ["unanswered tool call", [...kept.slice(0, 2), userMessage("continue")]],
+      [
+        "partial reply",
+        [
+          ...kept,
+          userMessage("continue"),
+          { ...failed, stopReason: "length", content: [{ type: "text", text: "Partial" }] },
+        ],
+      ],
+      [
+        "runtime context only",
+        [
+          ...kept,
+          {
+            ...userMessage("runtime facts"),
+            runtimeContext: { currentTurn: "runtime facts", runtime: "" },
+          } as unknown as Context["messages"][number],
+        ],
+      ],
+      [
+        "system update only",
+        [...kept, { ...userMessage("update"), operatorMessage: { turnScoped: false } }],
+      ],
+    ])("refuses without new user input: %s", async (_name, messages) => {
+      await expect(open([])(messages)).rejects.toMatchObject({ code: "persistent_chain_lost" });
+      expect(sseState.requests).toHaveLength(0);
+    });
+
+    it("refuses to open a window over rewritten history", async () => {
+      const answer = await open([])([...kept, userMessage("continue")], {
+        onPayload: (payload) => {
+          if (!isRecord(payload) || !Array.isArray(payload.input)) {
+            throw new Error("Expected Responses input");
+          }
+          return { ...payload, input: payload.input.slice(1) };
+        },
+      });
+      expect(answer.errorCode).toBe("persistent_chain_lost");
+      expect(sseState.requests).toHaveLength(0);
+    });
   });
 
   it.each([true, false])("links settled Persistent turns only when stored: %s", async (stored) => {

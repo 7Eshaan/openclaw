@@ -1,4 +1,10 @@
-import type { AssistantHistoryMessage, AssistantMessage, Model, Context } from "@openclaw/llm-core";
+import {
+  isRuntimeContextMessage,
+  type AssistantHistoryMessage,
+  type AssistantMessage,
+  type Context,
+  type Model,
+} from "@openclaw/llm-core";
 import { stableStringify } from "@openclaw/normalization-core";
 import { isRecord, isStringArray } from "@openclaw/normalization-core/record-coerce";
 import type { ResponseInput } from "openai/resources/responses/responses.js";
@@ -123,17 +129,59 @@ type DialogueIdentity = {
 export type CompactedDeadlineEvidence = {
   readonly timingIds: ReadonlySet<string>;
   readonly dialogue: readonly DialogueIdentity[];
+  readonly activation?: number;
 };
+
+export function isEmptyFailedReply(message: {
+  role: string;
+  stopReason?: unknown;
+  content?: unknown;
+}) {
+  return (
+    message.role === "assistant" &&
+    message.stopReason === "error" &&
+    Array.isArray(message.content) &&
+    message.content.length === 0
+  );
+}
+
+function awaitsReplyToUser(messages: Context["messages"]) {
+  const unanswered = new Set<string>();
+  for (const message of messages) {
+    if (message.role === "toolResult") {
+      unanswered.delete(message.toolCallId);
+    } else if (
+      message.role === "assistant" &&
+      message.stopReason !== "error" &&
+      message.stopReason !== "aborted"
+    ) {
+      for (const block of message.content) {
+        if (block.type === "toolCall") {
+          unanswered.add(block.id);
+        }
+      }
+    }
+  }
+  const last = messages.findLast(
+    (message) =>
+      !isRuntimeContextMessage(message) &&
+      !(message.role === "user" && message.operatorMessage) &&
+      !isEmptyFailedReply(message),
+  );
+  return unanswered.size === 0 && last?.role === "user";
+}
 
 export function restoreCompactedResponsesDeadline(
   context: Context,
   model: Model,
   sessionId: string,
   readHistory: (responseId: string) => readonly AssistantHistoryMessage[] | undefined,
-  discardsTiming?: (timingIds: ReadonlySet<string>) => boolean,
+  discardsTiming?: (timingIds: ReadonlySet<string>, newInput: boolean) => boolean,
 ): Context {
-  const first = context.messages.find((message) => message.role === "assistant");
-  if (!first?.responseId) {
+  const first = context.messages.find(
+    (message) => message.role === "assistant" && !isEmptyFailedReply(message),
+  );
+  if (first?.role !== "assistant" || !first.responseId) {
     return context;
   }
   const route = buildProviderReplayContext(model, { sessionId });
@@ -153,17 +201,16 @@ export function restoreCompactedResponsesDeadline(
   if (!history) {
     return context;
   }
+  let sameRoute = true;
   for (const prior of history) {
-    if (
-      !prior.responseId ||
-      prior.model !== model.id ||
-      prior.provider !== model.provider ||
-      prior.api !== model.api
-    ) {
+    if (prior.model !== model.id || prior.provider !== model.provider || prior.api !== model.api) {
+      sameRoute = false;
       break;
     }
-    const archived = replayTimingItems(readResponsesInputReplayState(prior)?.timing, route);
-    if (!archived) {
+    const priorTiming = readResponsesInputReplayState(prior)?.timing;
+    const archived = replayTimingItems(priorTiming, route);
+    if (!prior.responseId || !archived) {
+      sameRoute = priorTiming === undefined;
       break;
     }
     const deadline = deadlineOf(archived);
@@ -193,6 +240,7 @@ export function restoreCompactedResponsesDeadline(
           isRecord(entry) && isTimingItem(entry.item) ? [entry.item.id] : [],
         ),
       ),
+      sameRoute && awaitsReplyToUser(context.messages),
     )
   ) {
     return context;
@@ -350,11 +398,11 @@ function compactedDialogue(
   return dialogue;
 }
 
-export function matchCompletedReplies(
+export function matchCompactedDialogue(
   input: readonly unknown[],
-  admitted: CompactedDeadlineEvidence["dialogue"],
+  { dialogue: admitted, activation }: CompactedDeadlineEvidence,
   source: "request" | "provider-replay",
-): ReadonlySet<number> {
+): { completed: ReadonlySet<number>; activation?: number } {
   const replay = source === "provider-replay";
   const end = replay
     ? input.findLastIndex((item) => isRecord(item) && item.role === "user") + 1
@@ -363,34 +411,59 @@ export function matchCompletedReplies(
     ? admitted.slice(0, admitted.findLastIndex((item) => item.user) + 1)
     : admitted;
   const current = compactedDialogue(input, undefined, end);
-  const matches = new Set<number>();
-  if (preservesDialogue(expected, current)) {
-    for (const [i, item] of current.entries()) {
-      if (expected[i]?.completed) {
-        matches.add(item.index);
-      }
+  const completed = new Set<number>();
+  if (!preservesDialogue(expected, current)) {
+    return { completed };
+  }
+  for (const [i, item] of current.entries()) {
+    if (expected[i]?.completed) {
+      completed.add(item.index);
     }
   }
-  return matches;
+  return {
+    completed,
+    activation: activation === undefined ? undefined : current[activation]?.index,
+  };
 }
 
 export function captureCompactedDeadlineEvidence(
   input: ResponseInput,
   completed: ReadonlyMap<ResponseInput[number], string>,
   retainedIds?: ReadonlySet<string>,
+  newInput = false,
 ): CompactedDeadlineEvidence {
   const timingIds = new Set(retainedIds);
-  for (const item of input) {
+  let unanchored = -1;
+  let anchor: number | undefined;
+  for (const [index, item] of input.entries()) {
     const timing: unknown = item;
     if (!isTimingItem(timing)) {
       continue;
     }
     if (timing.type === "reasoning_deadline") {
+      anchor = index;
       break;
     }
     timingIds.add(timing.id);
+    unanchored = index;
   }
-  return { timingIds, dialogue: compactedDialogue(input, completed) };
+  const dialogue = compactedDialogue(input, completed);
+  const activation = dialogue.findLastIndex(
+    ({ user, index }) => user && index < (anchor ?? input.length),
+  );
+  const start = dialogue[activation]?.index ?? -1;
+  const opens =
+    start > unanchored &&
+    (anchor !== undefined ||
+      (newInput &&
+        input
+          .slice(start)
+          .every(
+            (item) =>
+              "role" in item &&
+              (item.role === "user" || item.role === "developer" || item.role === "system"),
+          )));
+  return { timingIds, dialogue, ...(opens ? { activation } : {}) };
 }
 
 export function assertCompactedDeadlineRebuild(
