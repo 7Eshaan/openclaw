@@ -201,33 +201,67 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     client.stop();
   });
 
-  it.each(["before sleep", "during wake"])("recovers a silent chat opened %s", async (when) => {
+  it.each(["before sleep", "on return", "during wake"])(
+    "recovers a silent chat opened %s",
+    async (when) => {
+      const client = createClient(webchat);
+      const ws = await openChat(client, 30, 100);
+      const sleep = () => vi.setSystemTime(Date.now() + 20_000);
+      if (when !== "before sleep") {
+        sleep();
+      }
+      if (when === "during wake") {
+        client.checkInboundSilence(true);
+        await vi.advanceTimersByTimeAsync(500);
+      }
+      const opening = startChat(client, subscribeMethod);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(JSON.parse(ws.sent.at(-1)!).method).toBe(subscribeMethod);
+      let list: Promise<unknown> | undefined;
+      if (when === "before sleep") {
+        sleep();
+      }
+      if (when !== "during wake") {
+        client.checkInboundSilence(true);
+        list = client.request("sessions.list", { limit: 1 }).catch(asError);
+        await vi.advanceTimersByTimeAsync(500);
+      }
+      const dial = wsInstances[1];
+      assert.isDefined(dial);
+      dial.emitConnectChallenge("wake");
+      await vi.advanceTimersByTimeAsync(501);
+      expect(ws.lastClose).toEqual({ code: 4000, reason: "inbound silence probe timeout" });
+      expect(wsInstances).toHaveLength(3);
+      await Promise.all([opening, list]);
+      client.stop();
+    },
+  );
+
+  it("finishes a measured slow opening after a quick confirmation ping", async () => {
     const client = createClient(webchat);
-    const ws = await openChat(client, 30, 100);
-    const wake = () => {
-      vi.setSystemTime(Date.now() + 20_000);
-      client.checkInboundSilence(true);
-    };
-    if (when === "during wake") {
-      wake();
-      await vi.advanceTimersByTimeAsync(500);
-    }
+    const ws = await openChat(client, 30, 8_000);
+    const before = probes(ws).length;
     const opening = startChat(client, subscribeMethod);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(JSON.parse(ws.sent.at(-1)!).method).toBe(subscribeMethod);
-    let list: Promise<unknown> | undefined;
-    if (when === "before sleep") {
-      wake();
-      list = client.request("sessions.list", { limit: 1 }).catch(asError);
-      await vi.advanceTimersByTimeAsync(500);
-    }
-    const dial = wsInstances[1];
-    assert.isDefined(dial);
-    dial.emitConnectChallenge("wake");
-    await vi.advanceTimersByTimeAsync(501);
-    expect(ws.lastClose).toEqual({ code: 4000, reason: "inbound silence probe timeout" });
-    expect(wsInstances).toHaveLength(3);
-    await Promise.all([opening, list]);
+    await vi.advanceTimersByTimeAsync(0);
+    const { id, method } = JSON.parse(ws.sent.at(-1)!);
+    expect(method).toBe(subscribeMethod);
+    await vi.advanceTimersByTimeAsync(17_100);
+    const confirmation = probes(ws)[before + 1];
+    assert.isDefined(confirmation);
+    ws.emitMessage(gatewaySuccessFrame(confirmation.id, {}));
+    await vi.advanceTimersByTimeAsync(7_900);
+    ws.emitMessage({ type: "event", event: "tick" });
+    await vi.advanceTimersByTimeAsync(20_000);
+    const reply = {
+      key: "main",
+      initialHistory: { ok: true, payload: { messages: ["x".repeat(9_000)] } },
+    };
+    const text = JSON.stringify(gatewaySuccessFrame(id, reply));
+    ws.emitMessage([cap, id, 0, text.length, text.slice(0, 8192)]);
+    await vi.advanceTimersByTimeAsync(4_000);
+    ws.emitMessage([cap, id, 8192, text.length, text.slice(8192)]);
+    expect(await opening).toMatchObject({ key: "main", initialHistory: { ok: true } });
+    expect(ws.lastClose).toBeNull();
     client.stop();
   });
 

@@ -1166,7 +1166,7 @@ export class GatewayBrowserClient {
             const grant = this.#chatGrant(probe?.recovery ? "live" : undefined);
             const held = last.pipeline?.chat ?? (grant && (probe?.recovery ? grant.chat : last));
             const fresh = !held && !this.#silentSendAt.chatSent;
-            this.#checkSleepGap(now, fresh && (!probe || this.#slow || kind !== "read"));
+            this.#checkSleepGap(now, fresh && (this.#slow || kind !== "read"));
             if (fresh && probe && !probe.abort.signal.aborted) {
               const cap = elapsedMs(probe.started, granted || now) + CHAT_WAIT_MS;
               probe.expiresAfterMs = granted ? cap : Math.min(probe.expiresAfterMs, cap);
@@ -1197,10 +1197,12 @@ export class GatewayBrowserClient {
         if (phase && this.#connectionHello) {
           const left = DEFAULT_TIMEOUT_MS - elapsedMs((start ??= watchTime()));
           const live = phase === "part" && elapsedMs((progress ??= this.#lastPart)) >= SLOW_RTT_MS;
-          slow ||= phase !== "start" && this.#lastProbeRoundTripMs >= SLOW_RTT_MS;
-          if (this.#lastProbeRoundTripMs < SLOW_RTT_MS && (left > 0 || !live)) {
+          const waiting = phase === "start";
+          const measured = this.#lastProbeRoundTripMs >= SLOW_RTT_MS;
+          slow = measured || (slow && (!waiting || this.#lastInboundActivityAt.lag));
+          if (!(waiting ? slow : measured) && (left > 0 || !live)) {
             const ms = Math.max(0, left, slow ? 5_000 - elapsedMs(this.#lastPart) : 0);
-            const ask = left > 0 && (phase === "start" || this.#slow);
+            const ask = left > 0 && (waiting || this.#slow);
             timer = setTimeout(() => (ask && hold() ? arm?.("start") : fail()), ms || left + 5_000);
           }
         }
