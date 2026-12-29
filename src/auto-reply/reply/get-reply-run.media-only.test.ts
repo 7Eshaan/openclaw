@@ -1650,8 +1650,12 @@ describe("runPreparedReply media-only handling", () => {
     expect(getFollowupTurnTestState().execute).toHaveBeenCalledOnce();
     return { submitted: expectDefined(submitted, "submitted photo"), recorded };
   }
-  async function derivedPhoto(kind: "description" | "notice", raw: string) {
-    const input = photoInput(raw);
+  async function derivedPhoto(
+    kind: "description" | "notice",
+    raw: string,
+    media?: NonNullable<ReplyRunParams["ctx"]["media"]>,
+  ) {
+    const input = photoInput(raw, media);
     const { applyMediaUnderstanding } = await import("../../media-understanding/apply.js");
     const runner = await import("../../media-understanding/runner.js");
     const understanding = vi
@@ -1690,6 +1694,30 @@ describe("runPreparedReply media-only handling", () => {
       resolvePhoto();
     }
     return { ...input, mediaUnderstandingContextBlocks };
+  }
+
+  async function applySkillBody(
+    params: Parameters<
+      typeof import("./get-reply-inline-actions.input.test-support.js").createHandleInlineActionsInput
+    >[0],
+  ) {
+    const { createHandleInlineActionsInput } =
+      await import("./get-reply-inline-actions.input.test-support.js");
+    const { handleInlineActions } = await import("./get-reply-inline-actions.js");
+    const commands = await import("./commands-core.js");
+    const handleCommands = vi
+      .spyOn(commands, "handleCommands")
+      .mockResolvedValue({ shouldContinue: true });
+    try {
+      const actions = await handleInlineActions(createHandleInlineActionsInput(params));
+      expect(actions.kind).toBe("continue");
+      if (actions.kind !== "continue") {
+        throw new Error("Expected the skill prompt to continue");
+      }
+      return actions;
+    } finally {
+      handleCommands.mockRestore();
+    }
   }
 
   it.each(["followup", "collect", "direct", "valid"] as const)(
@@ -1828,48 +1856,31 @@ describe("runPreparedReply media-only handling", () => {
           : {}),
       };
       if (kind === "skill-notice") {
-        const { createHandleInlineActionsInput } =
-          await import("./get-reply-inline-actions.input.test-support.js");
-        const { handleInlineActions } = await import("./get-reply-inline-actions.js");
-        const commands = await import("./commands-core.js");
-        const handleCommands = vi
-          .spyOn(commands, "handleCommands")
-          .mockResolvedValue({ shouldContinue: true });
-        try {
-          const actions = await handleInlineActions(
-            createHandleInlineActionsInput({
-              ctx,
-              typing: baseParams().typing,
-              cleanedBody: routed.cleanedBody,
-              command: routed.command,
-              overrides: {
-                cfg: { commands: { text: true } },
-                allowTextCommands: true,
-                directives: routed.directives,
-                preparedCaption: routed.preparedCaption,
-                skillCommands: [
-                  {
-                    name: "preserve_note",
-                    skillName: "preserve-note",
-                    description: "Preserve authored note",
-                    promptTemplate: `/skill preserve_note $ARGUMENTS\n\n${failedImageNote}`,
-                    bundleFormat: "claude",
-                  },
-                ],
+        const actions = await applySkillBody({
+          ctx,
+          typing: baseParams().typing,
+          cleanedBody: routed.cleanedBody,
+          command: routed.command,
+          overrides: {
+            cfg: { commands: { text: true } },
+            allowTextCommands: true,
+            directives: routed.directives,
+            preparedCaption: routed.preparedCaption,
+            skillCommands: [
+              {
+                name: "preserve_note",
+                skillName: "preserve-note",
+                description: "Preserve authored note",
+                promptTemplate: `/skill preserve_note $ARGUMENTS\n\n${failedImageNote}`,
+                bundleFormat: "claude",
               },
-            }),
-          );
-          expect(actions.kind).toBe("continue");
-          if (actions.kind !== "continue") {
-            throw new Error("Expected the skill prompt to continue");
-          }
-          expect(ctx.agentText).toBe(`${raw}\n\n${failedImageNote}`);
-          overrides.preparedCaption = actions.preparedCaption;
-          Object.assign(input.ctx, ctx);
-          Object.assign(input.sessionCtx, ctx, { BodyStripped: ctx.agentText });
-        } finally {
-          handleCommands.mockRestore();
-        }
+            ],
+          },
+        });
+        expect(ctx.agentText).toBe(`${raw}\n\n${failedImageNote}`);
+        overrides.preparedCaption = actions.preparedCaption;
+        Object.assign(input.ctx, ctx);
+        Object.assign(input.sessionCtx, ctx, { BodyStripped: ctx.agentText });
       }
     }
     const source = await preparePhoto(key, quote.pending, input, overrides);
@@ -1901,6 +1912,95 @@ describe("runPreparedReply media-only handling", () => {
       expect(submitted.images).toEqual([quoteImage]);
     }
   });
+
+  it.each(["prefix", "reference"] as const)(
+    "keeps pending skill edits consistent with model text: %s",
+    async (kind) => {
+      const key = `skill-edit-${kind}`;
+      const raw = `${kind === "prefix" ? "/caption_demo Old request." : "Use $caption_demo for the old request."} ${authoredPhotoText}`;
+      const revised = `${kind === "prefix" ? "/caption_demo New request." : "Use $caption_demo for the new request."} ${authoredPhotoText}`;
+      const tail = `\n\nKeep  authored tail:\n    ${failedImageNote}\nhttps://example.test/keep`;
+      const input = await derivedPhoto("notice", raw, [
+        { path: "/tmp/edit-direct.png", contentType: "image/png" },
+      ]);
+      const { buildTestCtx } = await import("./test-ctx.js");
+      const { routeReplyDirectivesForTest } =
+        await import("./get-reply-directives-routing.test-support.js");
+      const skills = await import("../../skills/discovery/chat-commands.js");
+      const skill = {
+        name: "caption_demo",
+        skillName: "caption-demo",
+        description: "Caption edit fixture",
+        ...(kind === "prefix"
+          ? { promptTemplate: `/caption_demo $ARGUMENTS${tail}`, bundleFormat: "claude" as const }
+          : {}),
+      };
+      const loadSkills = vi
+        .spyOn(skills, "prepareSkillCommandsForWorkspace")
+        .mockResolvedValue([skill]);
+      let latest = raw;
+      let source: InternalFollowupRun;
+      try {
+        const ctx = buildTestCtx({
+          ...input.ctx,
+          Provider: "telegram",
+          Surface: "telegram",
+          ChatType: "direct",
+          From: "telegram:111",
+          To: "telegram:bot",
+          OriginatingChannel: "telegram",
+          OriginatingTo: "111",
+          CommandAuthorized: true,
+        });
+        expect(ctx.CommandSource).toBeUndefined();
+        const routed = await routeReplyDirectivesForTest(ctx);
+        const actions = await applySkillBody({
+          ctx,
+          typing: baseParams().typing,
+          cleanedBody: routed.cleanedBody,
+          command: routed.command,
+          overrides: {
+            cfg: { commands: { text: true } },
+            allowTextCommands: true,
+            directives: routed.directives,
+            preparedCaption: routed.preparedCaption,
+            skillCommands: routed.skillCommands,
+          },
+        });
+        expect(actions.preparedCaption).toBeNull();
+        expect(ctx.MediaUnderstandingTranscriptText).toBe(raw);
+        expect(ctx.agentText?.startsWith(raw)).toBe(kind === "prefix");
+        Object.assign(input.ctx, ctx);
+        Object.assign(input.sessionCtx, ctx, { BodyStripped: ctx.agentText });
+        source = await preparePhoto(key, undefined, input, {
+          directives: routed.directives,
+          preparedCaption: actions.preparedCaption,
+          resolvedThinkLevel: (await routed.resolveModelLevels()).resolvedThinkLevel,
+          opts: {
+            turnAdoptionLifecycle: {
+              admission: "exclusive",
+              onAdopted: () => {},
+              readQueuedEdit: async () => latest,
+            },
+          },
+        });
+      } finally {
+        loadSkills.mockRestore();
+      }
+      latest = revised;
+      const { submitted, recorded } = await submitPhotos(key, [source]);
+      if (kind === "prefix") {
+        expect(submitted.prompt.endsWith(revised + tail)).toBe(true);
+        expect(submitted.prompt).not.toContain(raw);
+        expect(recorded?.content).toBe(revised);
+      } else {
+        expect(submitted.prompt).toContain(raw);
+        expect(submitted.prompt).not.toContain(revised);
+        expect(recorded?.content).toBe(raw);
+      }
+      expect(submitted.images).toEqual([quoteImage]);
+    },
+  );
 
   it("keeps the latest caption when steering declines before quote withdrawal", async () => {
     const key = "edited-photo-fallback";

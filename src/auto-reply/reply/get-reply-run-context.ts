@@ -793,8 +793,17 @@ export async function prepareReplyRunContext(params: RunPreparedReplyParams) {
             );
             const replace = (prepared: string, includeContext = true) => {
               const text = normalizeInboundTextNewlines(prepared);
-              if (unchanged || (includeContext && params.preparedCaption === null)) {
+              if (unchanged) {
                 return text;
+              }
+              if (includeContext && params.preparedCaption === null) {
+                if (latest === raw) {
+                  return text;
+                }
+                const original = normalizeInboundTextNewlines(raw);
+                return text.startsWith(original)
+                  ? normalizeInboundTextNewlines(latest) + text.slice(original.length)
+                  : undefined;
               }
               const originalCaption = includeContext ? (params.preparedCaption ?? raw) : raw;
               const original = render(
