@@ -263,9 +263,7 @@ export class GatewayBrowserClient {
           const frame = parts.receive(raw);
           if (frame === false) {
             this.#lastInboundActivityAt = this.#silentSendAt = watchTime();
-            const watch = this.#awaitingReply.get(parts.receivingId()!);
-            void (watch && elapsedMs(watch) >= DEFAULT_TIMEOUT_MS && watch.window?.());
-            delete watch?.chat;
+            delete this.#awaitingReply.get(parts.receivingId()!)?.chat;
             this.#clearInboundSilenceProbe();
           } else if (frame !== undefined) {
             handlers.message(frame);
@@ -430,7 +428,7 @@ export class GatewayBrowserClient {
       },
       onRequestTiming: (timing) => {
         const slow = timing.ok && timing.durationMs >= SLOW_RTT_MS;
-        this.#lastInboundActivityAt.defer ||= slow;
+        this.#lastInboundActivityAt.defer ||= slow && !this.#lastProbeRoundTripMs;
         this.#slowChat ||= timing.method === "connect" && slow;
         const waiting = this.#awaitingReply.get(timing.id);
         delete waiting?.chat;
@@ -1183,9 +1181,11 @@ export class GatewayBrowserClient {
     if (this.#replyParts && mode === true && timeoutMs === DEFAULT_TIMEOUT_MS && isRecord(query)) {
       const stop = new AbortController();
       Object.assign(requestOptions, { timeoutMs: FIRST_REPLY_TIMEOUT_MS, signal: stop.signal });
-      const defer = () => (timer = setTimeout(() => stop.abort(), UNANSWERED_REQUEST_SILENCE_MS));
+      const part = () => this.#awaitingReply.get(this.#replyParts?.receivingId() ?? "");
+      const abort = (slow = this.#slowChat) => (!slow || part()?.window !== window) && stop.abort();
+      const defer = () => (timer = setTimeout(abort, UNANSWERED_REQUEST_SILENCE_MS, true));
       const expire = () =>
-        this.#inboundSilenceProbe || this.#lastInboundActivityAt.defer ? defer() : stop.abort();
+        this.#inboundSilenceProbe || this.#lastInboundActivityAt.defer ? defer() : abort();
       window = (arm) =>
         !arm || this.#lastProbeRoundTripMs >= SLOW_RTT_MS
           ? clearTimeout(timer)
