@@ -264,9 +264,10 @@ export class GatewayBrowserClient {
           const frame = parts.receive(raw);
           if (frame === false) {
             this.#lastInboundActivityAt = this.#silentSendAt = watchTime();
+            const gap = elapsedMs(this.#lastPart, this.#lastInboundActivityAt);
             this.#lastPart = this.#lastInboundActivityAt;
             const read = this.#awaitingReply.get(parts.receivingId()!);
-            read?.window?.("part");
+            read?.window?.(this.#lastProbeRoundTripMs && gap >= SLOW_RTT_MS ? "first" : "part");
             delete read?.chat;
             this.#clearInboundSilenceProbe();
           } else if (frame !== undefined) {
