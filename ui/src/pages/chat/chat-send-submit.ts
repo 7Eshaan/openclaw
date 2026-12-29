@@ -654,7 +654,7 @@ async function submitChat(
     }
     let pendingSettings = getPendingChatPickerPatch(host, submittedSessionKey);
     const awaitingInitialHistory = isInitialChatHistoryUnavailable(host);
-    const applyRunPolicy = hasDirectSessionRun(host) || awaitingInitialHistory;
+    const applyRunPolicy = hasDirectSessionRun(host) || isChatBusy(host) || awaitingInitialHistory;
     const refreshTarget =
       !connectionBound && !recoveryRunId && !applyRunPolicy
         ? getChatRefreshSendTarget(host)
@@ -670,12 +670,14 @@ async function submitChat(
       !intent &&
       followUpMode !== "queue" &&
       (awaitingInitialHistory || canJoinSessionTurn(host, followUpMode));
-    const inheritedSteer =
+    const keepsOfflineOrder =
       followUpMode === "steer" &&
       !opts.followUpMode &&
       !host.settings?.chatFollowUpMode &&
-      !inlineEdit;
-    const activeRunQueueMode = allowActiveRunSend && !inheritedSteer ? followUpMode : undefined;
+      !inlineEdit &&
+      (reconnectSafeQueuedSendState(host) === "waiting-reconnect" ||
+        host.chatQueue.some((item) => item.sendState === "waiting-reconnect"));
+    const activeRunQueueMode = allowActiveRunSend && !keepsOfflineOrder ? followUpMode : undefined;
     const queuedText = trimHumanMentions(quotedMessage, effectiveMentions);
     if (!queuedText.text && !attachments) {
       return false;
@@ -705,6 +707,9 @@ async function submitChat(
       ...(refreshTarget?.history.sessionId ? { sessionId: refreshTarget.history.sessionId } : {}),
       ...(supersededFailureRunId ? { supersededFailureRunId } : {}),
       ...(activeRunQueueMode ? { queueMode: activeRunQueueMode } : {}),
+      ...(allowActiveRunSend && !awaitingInitialHistory && followUpMode !== "interrupt"
+        ? { waitingForInjection: true as const }
+        : {}),
       ...(intent
         ? { intent, ...(host.currentSessionId ? { sessionId: host.currentSessionId } : {}) }
         : {}),

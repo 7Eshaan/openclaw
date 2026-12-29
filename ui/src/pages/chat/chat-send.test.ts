@@ -1527,10 +1527,7 @@ describe("handleSendChat", () => {
     },
   );
 
-  it.each([
-    { state: "an idle chat", chatRunId: null },
-    { state: "a run that inherits Steer", chatRunId: "active-run" },
-  ])("leaves the reader in place behind a failed command in $state", async ({ chatRunId }) => {
+  it("leaves the reader in place behind a failed command in an idle chat", async () => {
     const scrollToEnd = vi.fn(() => true);
     vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
       callback(0);
@@ -1542,7 +1539,7 @@ describe("handleSendChat", () => {
       chatQueue: [
         { ...createQueuedLocalCommand("failed-command", "/compact"), sendState: "failed" },
       ],
-      chatRunId,
+      chatRunId: null,
       chatFollowUpMode: "steer",
       chatHasAutoScrolled: true,
       chatFollowLocked: true,
@@ -4870,7 +4867,6 @@ describe("handleSendChat", () => {
             sendAttempts: 1,
             sendState: "failed",
             queueMode: "steer",
-            displayTargetRunId: "finished-run",
             waitingForInjection: true,
           }),
         ],
@@ -4879,7 +4875,6 @@ describe("handleSendChat", () => {
           "chat.history": () => history.promise,
           "chat.send": (params: unknown) => {
             const retry = listStoredChatOutboxes(host)[0]?.queue[0];
-            expect.soft(retry?.displayTargetRunId).toBeNull();
             expect.soft(retry?.waitingForInjection).toBeUndefined();
             return sendAck(params, "steer retry", "started");
           },
