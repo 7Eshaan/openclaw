@@ -434,11 +434,7 @@ export class GatewayBrowserClient {
         this.#inboundSilenceProbe?.sent.delete(timing.id);
         this.#slow ||= timing.method === "connect" && timing.durationMs >= SLOW_RTT_MS;
         const waiting = this.#awaitingReply.get(timing.id);
-        const aborted = timing.errorCode === "CLIENT_ABORTED" && waiting && !waiting.window;
         void (waiting && Object.assign(waiting, { chat: undefined, window: undefined }));
-        if (aborted && this.#replyParts && this.#replyParts.receivingId() !== timing.id) {
-          void (this.#awaitingReply.delete(timing.id) && this.#armFirstReplyTimer());
-        }
         this.#replyParts?.retire(timing.id);
         this.#opts.onRequestTiming?.(timing);
       },
@@ -955,7 +951,7 @@ export class GatewayBrowserClient {
       now.lag = elapsedMs(probe.started, now) >= SLOW_RTT_MS;
       this.#lastProbeRoundTripMs = elapsedMs(sent, now);
       this.#slow = this.#lastProbeRoundTripMs >= SLOW_RTT_MS;
-      this.#awaitingReply.forEach((r) => (this.#slow || r.chat) && r.window?.("start"));
+      this.#awaitingReply.forEach((r) => r.window?.(r.chat ? "start" : "first"));
     }
     queueMicrotask(() => probe.abort.abort());
   }
@@ -1156,7 +1152,8 @@ export class GatewayBrowserClient {
           void (this.#inboundSilenceProbe?.idle && this.#clearInboundSilenceProbe());
           const probe = this.#inboundSilenceProbe;
           if (this.#replyParts && chat) {
-            const kind = window || page || !this.hello ? "read" : body?.sessionKey ? "send" : null;
+            const read = window || page || !this.hello || (query && this.#slow);
+            const kind = read ? "read" : body?.sessionKey ? "send" : null;
             const granted = (this.#slow || kind) && (first === true ? now : first);
             const last = this.#lastInboundActivityAt;
             const grant = this.#chatGrant(probe?.recovery ? "live" : undefined);
