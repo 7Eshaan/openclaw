@@ -159,6 +159,7 @@ export function controlUiStableChunkName(id: string): string | undefined {
       return "template-draft-runtime";
     case "src/shared/dedupe-by-key.ts":
       return "control-ui-boot-shared";
+    case "ui/src/lib/text-diff.ts":
     case "ui/src/pages/chat/components/chat-message-media.ts":
     case "ui/src/pages/chat/components/chat-message-deferred.tsx":
     case "ui/src/pages/chat/components/widget-preview-layout.ts":
@@ -167,6 +168,7 @@ export function controlUiStableChunkName(id: string): string | undefined {
     case "src/shared/weak-owner-map.ts":
     case "src/shared/agent-run-status.ts":
     case "ui/src/app/assistant-media.ts":
+    case "ui/src/lib/image-download.ts":
     case "ui/src/lib/download.ts":
     case "src/shared/html-escape.ts":
     case "src/utils/message-channel-constants.ts":
@@ -176,6 +178,7 @@ export function controlUiStableChunkName(id: string): string | undefined {
     case "ui/src/lib/shortest-suffix-labels.ts":
     case "ui/src/lib/text-direction.ts":
     case "ui/src/lib/reactive/application-native.ts":
+    case "ui/src/lib/reactive/document-root-attributes.ts":
     case "ui/src/lib/chat/follow-up-mode.ts":
     case "ui/src/lib/sessions/session-archive-reason.ts":
     case "ui/src/lib/sessions/session-message-subscriptions.runtime.ts":
@@ -187,6 +190,7 @@ export function controlUiStableChunkName(id: string): string | undefined {
     case "ui/src/components/session-menu-data.ts":
     case "ui/src/components/session-placement-action.ts":
     case "src/config/required-worker-profile.ts":
+    case "ui/src/app/native-editor-locality.runtime.ts":
     case "ui/src/app/native-gateways.runtime.ts":
     case "ui/src/pages/plugins/icon-loader.ts":
     case "ui/src/components/desktop/desktop-source.ts":
@@ -262,12 +266,11 @@ export function controlUiStableChunkName(id: string): string | undefined {
       return "route-chrome";
     case "ui/src/lib/phone-layout.ts":
     case "ui/src/lib/reactive/pending-focus.ts":
-      return "navigation-helpers";
     case "ui/src/components/solid/menu-trigger.tsx":
     case "ui/src/components/menu-shortcut-activation.ts":
     case "ui/src/components/solid/refresh-button.tsx":
     case "ui/src/components/solid/radio-navigation.ts":
-      return "optional-controls";
+      return "navigation-helpers";
     case "packages/gateway-protocol/src/theme-builtins.ts":
     case "ui/src/pages/config/config-page.tsx":
       return "config-page";
@@ -552,6 +555,8 @@ export function createControlUiCodeSplitting(options: { includeBootGroups?: bool
                 modules.add("node_modules/@solidjs/signals/dist/prod/deferred.js");
                 modules.add("ui/src/lib/reactive/callback-owner.ts");
                 modules.add("ui/src/lib/reactive/visible-poll.ts");
+                modules.add("ui/src/lib/config/config-mutation-runner.ts");
+                modules.add("ui/src/lib/plugins/index.ts");
                 modules.add("ui/src/lib/scroll-behavior.ts");
                 modules.add("ui/src/lib/clipboard.ts");
                 modules.add("ui/src/components/copy-button-state.ts");
