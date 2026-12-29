@@ -242,110 +242,144 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     },
   );
 
-  it("keeps the wake reply window for an approval sent during a pending opening", async () => {
-    const client = createClient(webchat);
-    const ws = await openChat(client, 30, 100);
-    const opening = startChat(client, subscribeMethod);
-    await vi.advanceTimersByTimeAsync(0);
-    Object.assign(document, { visibilityState: "hidden" });
-    await vi.advanceTimersByTimeAsync(26_000);
-    Object.assign(document, { visibilityState: "visible" });
-    client.checkInboundSilence(true);
-    const method = "exec.approval.resolve";
-    const result = client.request(method, { id: "example", decision: "deny" }).catch(asError);
-    const { id } = JSON.parse(ws.sent.at(-1)!);
-    await vi.advanceTimersByTimeAsync(10_000);
-    expect(ws.lastClose).toBeNull();
-    ws.emitMessage(gatewaySuccessFrame(id, { ok: true }));
-    expect(await result).toEqual({ ok: true });
-    expect(await opening).toMatchObject(sentTimeout);
-    expect(ws.sent.filter((frame) => JSON.parse(frame).method === method)).toHaveLength(1);
-    client.stop();
-  });
-
-  it.each(["confirmation", "refocus", "quiet gap", "fast stall", "recheck", "progress", "ping"])(
-    "bounds multipart history after %s",
-    async (mode) => {
+  it.each(["before", "after"])(
+    "keeps the reply window for an approval sent %s wake",
+    async (when) => {
       const client = createClient(webchat);
-      const recheck = mode === "recheck";
-      const stall = mode === "fast stall" || recheck;
-      const continuous = mode === "progress" || mode === "ping";
-      const ws = recheck
-        ? await openChat(client, 2_400)
-        : await openChat(client, 30, mode === "progress" ? 0 : stall || continuous ? 100 : 8_000);
-      const before = probes(ws).length;
-      const start = Date.now();
-      const until = (ms: number) => vi.advanceTimersByTimeAsync(start + ms - Date.now());
-      let settledAt: number | undefined;
-      const opening = startChat(client, subscribeMethod).then((result) => {
-        settledAt = Date.now() - start;
-        return result;
-      });
-      await until(0);
-      const { id, method } = JSON.parse(ws.sent.at(-1)!);
-      expect(method).toBe(subscribeMethod);
-      const reply = {
-        key: "main",
-        initialHistory: {
-          ok: true,
-          payload: { messages: ["x".repeat(stall || continuous ? 26_000 : 9_000)] },
-        },
-      };
-      const text = JSON.stringify(gatewaySuccessFrame(id, reply));
-      const part = (offset: number) =>
-        ws.emitMessage([cap, id, offset, text.length, text.slice(offset, offset + 8192)]);
-      if (continuous) {
-        for (const [i, at] of [23_000, 25_500, 28_000, 30_500].entries()) {
-          await until(at);
-          part(i * 8192);
-          if (mode === "ping" && i === 2) {
-            client.checkInboundSilence(true);
-            await until(28_100);
-            ws.emitMessage(gatewaySuccessFrame(probes(ws).at(-1)!.id, {}));
-          }
-        }
-        expect(await opening).toMatchObject(reply);
-      } else if (stall) {
-        if (recheck) {
-          await until(5_100);
-          ws.emitMessage(gatewaySuccessFrame(probes(ws)[0]!.id, {}));
-        }
-        for (const [i, at] of [32_000, 32_100, 34_200].entries()) {
-          await until(at);
-          part(i * 8192);
-        }
-        await until(35_000);
-        expect(settledAt).toBe(35_000);
-        expect(await opening).toMatchObject({ ...sentTimeout, timeoutMs: 30_000 });
-      } else {
-        const refocus = mode === "refocus";
-        if (mode !== "confirmation") {
-          await until(10_000);
-          part(0);
-        }
-        if (mode !== "quiet gap") {
-          if (refocus) {
-            client.checkInboundSilence(true);
-          }
-          await until(refocus ? 10_100 : 17_100);
-          const ping = probes(ws)[before + 1];
-          assert.isDefined(ping);
-          ws.emitMessage(gatewaySuccessFrame(ping.id, {}));
-          await until(25_000);
-          ws.emitMessage({ type: "event", event: "tick" });
-        }
-        if (mode === "confirmation") {
-          await until(45_000);
-          part(0);
-        }
-        await until(49_000);
-        part(8192);
-        expect(await opening).toMatchObject({ key: "main", initialHistory: { ok: true } });
-      }
+      const ws = await openChat(client, 30, 100);
+      const early = when === "before";
+      const pending = startChat(client, early ? "chat.send" : subscribeMethod);
+      const method = "exec.approval.resolve";
+      const approve = () =>
+        client.request(method, { id: "example", decision: "deny" }).catch(asError);
+      await vi.advanceTimersByTimeAsync(early ? 15_000 : 0);
+      const approval = early ? approve() : undefined;
+      Object.assign(document, { visibilityState: "hidden" });
+      await vi.advanceTimersByTimeAsync(early ? 19_000 : 26_000);
+      Object.assign(document, { visibilityState: "visible" });
+      client.checkInboundSilence(true);
+      const result = approval ?? approve();
+      const sent = ws.sent
+        .map((frame) => JSON.parse(frame))
+        .filter((frame) => frame.method === method);
+      expect(sent).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(early ? 2_000 : 10_000);
       expect(ws.lastClose).toBeNull();
+      ws.emitMessage(gatewaySuccessFrame(sent[0].id, { ok: true }));
+      expect(await result).toEqual({ ok: true });
+      if (!early) {
+        expect(await pending).toMatchObject(sentTimeout);
+      }
       client.stop();
+      await pending;
     },
   );
+
+  const multipart = [
+    "confirmation",
+    "refocus",
+    "quiet gap",
+    "fast stall",
+    "recheck",
+    "progress",
+    "ping",
+    "pair",
+    "late wake",
+  ];
+  it.each(multipart)("bounds multipart history after %s", async (mode) => {
+    const client = createClient(webchat);
+    const recheck = mode === "recheck";
+    const stall = mode === "fast stall" || recheck;
+    const continuous = mode === "progress" || mode === "ping";
+    const pair = mode === "pair";
+    const fast = stall || mode === "ping" || pair;
+    const ping = mode === "progress" ? 0 : fast ? 100 : mode === "late wake" ? 2_400 : 8_000;
+    const ws = recheck ? await openChat(client, 2_400) : await openChat(client, 30, ping);
+    const before = probes(ws).length;
+    const start = Date.now();
+    const until = (ms: number) => vi.advanceTimersByTimeAsync(start + ms - Date.now());
+    let settledAt: number | undefined;
+    const opening = startChat(client, subscribeMethod).then((result) => {
+      settledAt = Date.now() - start;
+      return result;
+    });
+    await until(0);
+    const { id, method } = JSON.parse(ws.sent.at(-1)!);
+    expect(method).toBe(subscribeMethod);
+    const reply = {
+      key: "main",
+      initialHistory: {
+        ok: true,
+        payload: { messages: ["x".repeat(stall || continuous ? 26_000 : pair ? 17_000 : 9_000)] },
+      },
+    };
+    const text = JSON.stringify(gatewaySuccessFrame(id, reply));
+    const part = (offset: number) =>
+      ws.emitMessage([cap, id, offset, text.length, text.slice(offset, offset + 8192)]);
+    if (mode === "late wake") {
+      await until(13_500);
+      vi.setSystemTime(Date.now() + 16_000);
+      client.checkInboundSilence(true);
+      await until(34_300);
+      wsInstances[1]?.emitConnectChallenge("wake");
+      await until(45_000);
+      expect(ws.lastClose).toBeNull();
+      part(0);
+      await until(49_000);
+      part(8192);
+      expect(await opening).toMatchObject(reply);
+    } else if (continuous || pair) {
+      const times = pair ? [28_000, 29_000, 30_500] : [23_000, 25_500, 28_000, 30_500];
+      for (const [i, at] of times.entries()) {
+        await until(at);
+        part(i * 8192);
+        if (mode === "ping" && i === 2) {
+          client.checkInboundSilence(true);
+          await until(28_100);
+          ws.emitMessage(gatewaySuccessFrame(probes(ws).at(-1)!.id, {}));
+        }
+      }
+      expect(await opening).toMatchObject(reply);
+    } else if (stall) {
+      if (recheck) {
+        await until(5_100);
+        ws.emitMessage(gatewaySuccessFrame(probes(ws)[0]!.id, {}));
+      }
+      for (const [i, at] of [32_000, 32_100, 34_200].entries()) {
+        await until(at);
+        part(i * 8192);
+      }
+      await until(35_000);
+      expect(settledAt).toBe(35_000);
+      expect(await opening).toMatchObject({ ...sentTimeout, timeoutMs: 30_000 });
+    } else {
+      const refocus = mode === "refocus";
+      if (mode !== "confirmation") {
+        await until(10_000);
+        part(0);
+      }
+      if (mode !== "quiet gap") {
+        if (refocus) {
+          client.checkInboundSilence(true);
+        }
+        await until(refocus ? 10_100 : 17_100);
+        const ping = probes(ws)[before + 1];
+        assert.isDefined(ping);
+        ws.emitMessage(gatewaySuccessFrame(ping.id, {}));
+        await until(25_000);
+        ws.emitMessage({ type: "event", event: "tick" });
+      }
+      if (mode === "confirmation") {
+        await until(45_000);
+        part(0);
+      }
+      await until(49_000);
+      part(8192);
+      expect(await opening).toMatchObject({ key: "main", initialHistory: { ok: true } });
+    }
+    expect(ws.lastClose).toBeNull();
+    client.stop();
+  });
 
   const joins = [-2, -1, 4_000, 4_999, 5_001, 17_000, 17_001].flatMap((at) =>
     [0, 8_000].flatMap((ping) => ["chat.send", subscribeMethod].map((m) => [m, ping, at] as const)),

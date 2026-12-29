@@ -810,7 +810,7 @@ export class GatewayBrowserClient {
       probe = null;
     }
     if (probe) {
-      if (probe.confirmAfterMs === null || elapsedMs(probe.started, now) < probe.confirmAfterMs) {
+      if (probe.confirmAfterMs === null || age < probe.confirmAfterMs) {
         return;
       }
       probe.confirmAfterMs = null;
@@ -820,7 +820,7 @@ export class GatewayBrowserClient {
       const idle = !wake && idleMs >= delay && (quiet || !this.#client.hasPendingRequests);
       if (
         !wake &&
-        elapsedMs(this.#lastInboundActivityAt, now) < this.#maxInboundSilenceMs &&
+        gapMs < this.#maxInboundSilenceMs &&
         (!idle || (rpc && this.#lastProbeRoundTripMs >= SLOW_RTT_MS)) &&
         (this.#silentSendAt === null ||
           elapsedMs(this.#silentSendAt, now) < UNANSWERED_REQUEST_SILENCE_MS)
@@ -859,8 +859,10 @@ export class GatewayBrowserClient {
         const warm = rpc && rpc === this.#lastInboundActivityAt.pipeline;
         const left = warm ? Math.max(rest, DEFAULT_TIMEOUT_MS - gapMs) : rest;
         const capMs = Math.min(probe.expiresAfterMs, CHAT_WAIT_MS - UNANSWERED_REQUEST_SILENCE_MS);
-        if (slept || (wake && epoch && left > 0)) {
+        if (wake) {
           probe.recovery = probe.expiresAfterMs;
+        }
+        if (slept || (wake && epoch && left > 0)) {
           const grace = this.#unrepeatable.size || left > 0 ? 2 * WAKE_REPLY_GRACE_MS : dial;
           probe.expiresAfterMs = rpc && !slept ? left : Math.min(capMs, Math.max(grace, left));
         } else if (epoch) {
@@ -918,7 +920,9 @@ export class GatewayBrowserClient {
   }
   #mayReplaceEarly(probe: SilenceProbe): boolean {
     return (
-      this.#inboundSilenceProbe === probe && !this.#unrepeatable.size && !this.#chatGrant("live")
+      this.#inboundSilenceProbe === probe &&
+      !this.#unrepeatable.size &&
+      !this.#chatGrant(probe.span ? undefined : "live")
     );
   }
 
@@ -1213,7 +1217,8 @@ export class GatewayBrowserClient {
           if (!slow) {
             const live =
               phase === "part" &&
-              elapsedMs((progress ??= this.#lastPart)) >= SLOW_RTT_MS &&
+              (elapsedMs((progress ??= this.#lastPart)) >= SLOW_RTT_MS ||
+                (left > 0 && gapMs < SLOW_RTT_MS)) &&
               (elapsedMs(start, progress) < DEFAULT_TIMEOUT_MS ||
                 (!startedFast && gapMs < SLOW_RTT_MS));
             const ask = left > 0 && (waiting || this.#slow);
