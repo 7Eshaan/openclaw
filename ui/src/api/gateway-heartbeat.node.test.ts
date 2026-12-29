@@ -293,8 +293,8 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     const continuous = mode === "progress" || mode === "ping";
     const pair = mode === "pair";
     const fast = stall || mode === "ping" || pair;
-    const ping = mode === "progress" ? 0 : fast ? 100 : mode === "late wake" ? 2_400 : 8_000;
-    const ws = recheck ? await openChat(client, 2_400) : await openChat(client, 30, ping);
+    const rtt = mode === "progress" ? 0 : fast ? 100 : mode === "late wake" ? 2_400 : 8_000;
+    const ws = recheck ? await openChat(client, 2_400) : await openChat(client, 30, rtt);
     const before = probes(ws).length;
     const start = Date.now();
     const until = (ms: number) => vi.advanceTimersByTimeAsync(start + ms - Date.now());
