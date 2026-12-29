@@ -952,7 +952,7 @@ export class GatewayBrowserClient {
     }
     const now = this.#lastInboundActivityAt;
     if (elapsedMs(probe.started, now) <= probe.expiresAfterMs) {
-      now.defer = true;
+      now.defer = elapsedMs(probe.started, now) >= SLOW_RTT_MS;
       this.#lastProbeRoundTripMs = elapsedMs(sent, now);
       this.#slowChat = this.#lastProbeRoundTripMs >= SLOW_RTT_MS;
       void (this.#slowChat && this.#awaitingReply.forEach((wait) => wait.window?.()));
