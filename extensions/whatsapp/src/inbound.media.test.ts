@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { Readable as NodeReadable } from "node:stream";
 import { setTimeout as waitForLogTick } from "node:timers/promises";
 import type { proto } from "baileys";
 import { extractErrorCode } from "openclaw/plugin-sdk/error-runtime";
@@ -396,6 +397,7 @@ describe("web inbound media saves with extension", () => {
     send("img1", imageMessage());
 
     const first = await waitForMessage(onMessage);
+    expect(first.payload.media?.source).toBeUndefined();
     const mediaPath = requireMediaPath(first.payload.media?.path);
     expect(path.extname(mediaPath)).toBe(".jpg");
     const stat = await fs.stat(mediaPath);
@@ -417,34 +419,56 @@ describe("web inbound media saves with extension", () => {
     expect(lastCall[4]).toBe(fileName);
   });
 
-  it("stores quoted image media from reply context", async () => {
-    const { onMessage, send } = await startMediaCase();
+  it.each([
+    { kind: "image", contentType: "image/jpeg", extension: ".jpg" },
+    { kind: "document-image", contentType: "image/png", extension: ".png" },
+    { kind: "document-pdf", contentType: "application/pdf", extension: ".pdf" },
+  ] as const)(
+    "stores quoted media from reply context: $kind",
+    async ({ kind, contentType, extension }) => {
+      const { onMessage, send } = await startMediaCase();
+      const messageId = `quote-media-${kind}`;
+      const isDocument = kind !== "image";
+      if (isDocument) {
+        const bytes =
+          kind === "document-image"
+            ? Buffer.from(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jZrUAAAAASUVORK5CYII=",
+                "base64",
+              )
+            : Buffer.from("%PDF-1.7\n%%EOF\n");
+        downloadMediaMessageMock.mockImplementationOnce(() => NodeReadable.from([bytes]));
+      }
+      send(
+        messageId,
+        quotedReply("@bot what is this?", {
+          stanzaId: `quoted-${kind}`,
+          participant: "222@s.whatsapp.net",
+          mentionedJid: ["me@s.whatsapp.net"],
+          quotedMessage: isDocument
+            ? { documentMessage: { mimetype: contentType, fileName: `attachment${extension}` } }
+            : imageMessage(),
+        }),
+        "111@g.us",
+      );
 
-    send(
-      "quote-img-reply",
-      quotedReply("@bot what is this?", {
-        stanzaId: "quoted-image",
-        participant: "222@s.whatsapp.net",
-        mentionedJid: ["me@s.whatsapp.net"],
-        quotedMessage: imageMessage(),
-      }),
-      "111@g.us",
-    );
-
-    const inbound = await waitForMessage(onMessage);
-    expect(inbound.quote?.body).toBe("");
-    expect(inbound.quote?.media).toEqual({ contentType: "image/jpeg", kind: "image" });
-    const mediaPath = requireMediaPath(inbound.payload.media?.path);
-    expect(inbound.payload.media).toMatchObject({ source: "quote" });
-    expect(inbound.payload.media).not.toHaveProperty("messageId");
-    expect(path.extname(mediaPath)).toBe(".jpg");
-    expect(saveMediaStreamSpy).toHaveBeenCalled();
-    const lastCall = latestSaveMediaStreamCall();
-    expect(lastCall[1]).toBe("image/jpeg");
-    expect(
-      lookupInboundMessageMeta("default", "111@g.us", "quote-img-reply")?.media,
-    ).toBeUndefined();
-  });
+      const inbound = await waitForMessage(onMessage);
+      expect(inbound.quote?.body).toBe("");
+      expect(inbound.quote?.media).toEqual({
+        contentType,
+        kind: isDocument ? "document" : "image",
+      });
+      const mediaPath = requireMediaPath(inbound.payload.media?.path);
+      expect(inbound.payload.media?.source).toBe(kind === "document-pdf" ? undefined : "quote");
+      expect(inbound.payload.media?.kind).toBe(kind === "document-pdf" ? "document" : "image");
+      expect(inbound.payload.media).not.toHaveProperty("messageId");
+      expect(path.extname(mediaPath)).toBe(extension);
+      expect(saveMediaStreamSpy).toHaveBeenCalled();
+      const lastCall = latestSaveMediaStreamCall();
+      expect(lastCall[1]).toBe(contentType);
+      expect(lookupInboundMessageMeta("default", "111@g.us", messageId)?.media).toBeUndefined();
+    },
+  );
 
   describe("group registry", () => {
     const groups = { "registered@g.us": {} };

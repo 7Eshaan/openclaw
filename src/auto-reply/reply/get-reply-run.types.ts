@@ -1,4 +1,5 @@
 import type { FastMode } from "@openclaw/normalization-core/string-coerce";
+import type { AttachmentContextBlock } from "../../../packages/media-understanding-common/src/format.js";
 import type { AutoFallbackPrimaryProbe } from "../../agents/agent-scope.js";
 import type { ModelCatalogEntry } from "../../agents/model-catalog.types.js";
 import type { PreparedCandidateModelProfile } from "../../agents/model-profile.types.js";
@@ -33,6 +34,7 @@ export type RunPreparedReplyParams = {
   commandSource?: string;
   allowTextCommands: boolean;
   unavailableMediaIndexes?: ReadonlySet<number>;
+  mediaUnderstandingContextBlocks?: AttachmentContextBlock[];
   workspaceNotice?: string;
   workspaceRestoreError?: Error;
   selectPreparedLinks?: (edited: string) => string;

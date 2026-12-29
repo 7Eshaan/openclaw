@@ -404,6 +404,9 @@ describe("getReplyFromConfig message hooks", () => {
       mimeType: "image/png",
       attachmentIndex: 0,
     } as const;
+    const contextBlocks = [
+      { text: "Prepared attachment notice", consumesMarkerBudget: true, attachmentIndex: 0 },
+    ];
     vi.mocked(defaultModel).mockReturnValueOnce({
       defaultProvider: model.provider,
       defaultModel: model.model,
@@ -422,7 +425,7 @@ describe("getReplyFromConfig message hooks", () => {
         },
       ];
       Object.assign(params.ctx, bodyFields(enrichedBody), { BodyForCommands: enrichedBody });
-      return { extractedFileImages: [extractedPdfPage] };
+      return { extractedFileImages: [extractedPdfPage], contextBlocks };
     });
     mocks.resolveReplyDirectives.mockResolvedValueOnce(
       continueReply(ctx, {
@@ -460,6 +463,7 @@ describe("getReplyFromConfig message hooks", () => {
         MediaUnderstanding: [{ provider: "openai", model: "gpt-4o", text: "a tiny dot image" }],
       },
       opts: { extractedFileImages: [extractedPdfPage] },
+      mediaUnderstandingContextBlocks: contextBlocks,
     });
     expect(stageMedia).not.toHaveBeenCalled();
   });

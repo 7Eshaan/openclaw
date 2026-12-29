@@ -771,7 +771,7 @@ export async function prepareReplyRunContext(params: RunPreparedReplyParams) {
             const outputs = originalOutputs.filter(
               (output) => !omittedMediaIndexes?.has(output.attachmentIndex),
             );
-            const originalBlocks = sessionCtx.MediaUnderstandingContextBlocks ?? [];
+            const originalBlocks = params.mediaUnderstandingContextBlocks ?? [];
             const blocks = originalBlocks.filter(
               (block) =>
                 block.attachmentIndex === undefined ||

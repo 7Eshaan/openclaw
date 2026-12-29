@@ -33,6 +33,7 @@ import { buildProviderRegistry, normalizeMediaAttachments, runCapability } from 
 
 export type ApplyMediaUnderstandingResult = {
   extractedFileImages: ExtractedFileImage[];
+  contextBlocks?: AttachmentContextBlock[];
   enableLocalPathSelfServe?: (
     contexts: MsgContext[],
     stagedPaths?: ReadonlyMap<number, string>,
@@ -312,9 +313,6 @@ export async function applyMediaUnderstanding(params: {
     });
     const contextBlocks = [...fileContext.blocks, ...mediaMarkers];
     if (outputs.length > 0 || contextBlocks.length > 0) {
-      if (ctx.media?.some((fact) => fact.source === "quote" && isImageMediaFact(fact))) {
-        ctx.MediaUnderstandingContextBlocks = contextBlocks;
-      }
       const enrich = (body?: string, blocks = contextBlocks) =>
         formatMediaUnderstandingBody({ body, outputs, contextBlocks: blocks });
       const agentBody = ctx.agentText ?? ctx.BodyForAgent ?? ctx.Body;
@@ -328,6 +326,9 @@ export async function applyMediaUnderstanding(params: {
 
     return {
       extractedFileImages: fileContext.images,
+      ...(ctx.media?.some((fact) => fact.source === "quote" && isImageMediaFact(fact))
+        ? { contextBlocks }
+        : {}),
       ...(fileContext.localPathSelfServeUpgrades.length > 0
         ? {
             enableLocalPathSelfServe: (
@@ -351,7 +352,7 @@ export async function applyMediaUnderstanding(params: {
                       context[field] = value.replace(upgrade.fallback, selfServe);
                     }
                   }
-                  for (const block of context.MediaUnderstandingContextBlocks ?? []) {
+                  for (const block of contextBlocks) {
                     if (block.attachmentIndex === upgrade.attachmentIndex) {
                       block.text = selfServe;
                     }

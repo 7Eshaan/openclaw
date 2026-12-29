@@ -1676,8 +1676,10 @@ describe("runPreparedReply media-only handling", () => {
               ]
             : [],
       }));
+    let mediaUnderstandingContextBlocks: ReplyRunParams["mediaUnderstandingContextBlocks"];
     try {
-      await applyMediaUnderstanding({ ctx: input.ctx, cfg: {} });
+      const result = await applyMediaUnderstanding({ ctx: input.ctx, cfg: {} });
+      mediaUnderstandingContextBlocks = result.contextBlocks;
     } finally {
       understanding.mockRestore();
     }
@@ -1687,7 +1689,7 @@ describe("runPreparedReply media-only handling", () => {
       expect(input.ctx.MediaUnderstanding ?? []).toEqual([]);
       resolvePhoto();
     }
-    return input;
+    return { ...input, mediaUnderstandingContextBlocks };
   }
 
   it.each(["followup", "collect", "direct", "valid"] as const)(
