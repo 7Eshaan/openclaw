@@ -774,9 +774,9 @@ export class GatewayBrowserClient {
     const dial = this.#inboundSilenceProbe ? WAKE_DIAL_TIMEOUT_MS : UNANSWERED_REQUEST_SILENCE_MS;
     const slept = wake && this.#checkSleepGap(now, false, epoch);
     void (wake && this.#replyParts && this.#firstReplyTimer && this.#armFirstReplyTimer());
-    const oldest = this.#firstReplyTimer === undefined && this.#awaitingReply.keys().next().value;
-    const part = oldest === this.#replyParts?.receivingId() && this.#lastPart;
-    if (oldest && (!part || elapsedMs(part, now) >= UNANSWERED_REQUEST_SILENCE_MS)) {
+    const flowing = elapsedMs(this.#lastPart, now) < 5_000 && this.#replyParts?.receivingId();
+    const due = !this.#firstReplyTimer && [...this.#awaitingReply].find(([id]) => id !== flowing);
+    if (due && elapsedMs(due[1], now) >= FIRST_REPLY_TIMEOUT_MS) {
       this.forceReconnect("gateway first reply timeout");
       return;
     }
@@ -955,7 +955,7 @@ export class GatewayBrowserClient {
       now.lag = elapsedMs(probe.started, now) >= SLOW_RTT_MS;
       this.#lastProbeRoundTripMs = elapsedMs(sent, now);
       this.#slow = this.#lastProbeRoundTripMs >= SLOW_RTT_MS;
-      void (this.#slow && this.#awaitingReply.forEach((wait) => wait.window?.()));
+      this.#awaitingReply.forEach((r) => (this.#slow || r.chat) && r.window?.("start"));
     }
     queueMicrotask(() => probe.abort.abort());
   }
@@ -1189,10 +1189,10 @@ export class GatewayBrowserClient {
       window = (phase) => {
         clearTimeout(timer);
         stop.signal.throwIfAborted();
-        if (phase && this.#connectionHello && this.#lastProbeRoundTripMs < SLOW_RTT_MS) {
+        if (phase && this.#connectionHello) {
           const left = DEFAULT_TIMEOUT_MS - elapsedMs((start ??= watchTime()));
-          const part = phase === "part" && (progress ??= this.#lastInboundActivityAt);
-          if (left > 0 || !part || elapsedMs(part) < SLOW_RTT_MS) {
+          const live = phase === "part" && elapsedMs((progress ??= this.#lastPart)) >= SLOW_RTT_MS;
+          if (this.#lastProbeRoundTripMs < SLOW_RTT_MS && (left > 0 || !live)) {
             const ms = left > 0 ? left : left + UNANSWERED_REQUEST_SILENCE_MS;
             const probe = left > 0 && (phase === "start" || this.#slow);
             timer = setTimeout(() => (probe && hold() ? window?.("start") : expire()), ms);

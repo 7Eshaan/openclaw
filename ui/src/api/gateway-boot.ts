@@ -223,7 +223,7 @@ export class EarlyGateway {
     try {
       const subscription = await pending;
       const runtime = this.subscriptionRuntime;
-      if (!runtime || !live()) {
+      if (this.draining || !runtime || !live()) {
         release.push(subscription);
         throw new Error("Early Gateway retired");
       }
