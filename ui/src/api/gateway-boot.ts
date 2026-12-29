@@ -3,7 +3,6 @@ import type {
   GatewaySessionMessageSubscriptionOptions,
 } from "@openclaw/gateway-client/browser";
 import { canSubscribeSessionApprovals } from "../app/session-approval-access.ts";
-import { listen } from "../lib/reactive/listener.ts";
 import { areUiSessionKeysEquivalent } from "../lib/sessions/session-key.ts";
 import {
   GatewayBrowserClient,
@@ -213,10 +212,11 @@ export class EarlyGateway {
       return null;
     }
     const historyMatches = JSON.stringify(options.initialHistory) === JSON.stringify(this.history);
-    let unlisten: (() => void) | undefined;
+    const drain = () => this.drain();
     if (this.owner && owns && historyMatches && live()) {
       clearTimeout(this.timeout);
-      unlisten = options.signal && listen(options.signal, "abort", () => this.drain());
+      this.client.releasingHistory = (query) => query === this.history && !live();
+      options.signal?.addEventListener("abort", drain, { once: true });
     }
     const release: GatewaySessionMessageSubscription[] = [];
     try {
@@ -249,12 +249,11 @@ export class EarlyGateway {
       }
       return subscription;
     } finally {
-      unlisten?.();
+      this.client.releasingHistory = undefined;
+      options.signal?.removeEventListener("abort", drain);
       this.drain();
       const free = drop ?? this.subscriptionRuntime?.releaseGatewaySessionMessageSubscription;
-      for (const handle of release) {
-        await free?.(handle);
-      }
+      await release.reduce((done, handle) => done.then(() => free?.(handle)), Promise.resolve());
     }
   }
 
