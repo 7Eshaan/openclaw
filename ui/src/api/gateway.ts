@@ -911,7 +911,7 @@ export class GatewayBrowserClient {
   #mayReplaceEarly(probe: SilenceProbe): boolean {
     const at = this.#silentSendAt?.chatSent;
     const busy = this.#unrepeatable.size || (at && this.#chatGrant(at)) || this.#chatGrant("live");
-    return !busy && probe.recovery !== "reading" && this.#inboundSilenceProbe === probe;
+    return !busy && this.#inboundSilenceProbe === probe;
   }
 
   async #replaceSilentSocket(probe: SilenceProbe): Promise<void> {

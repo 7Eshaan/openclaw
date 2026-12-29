@@ -201,6 +201,26 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     client.stop();
   });
 
+  it("recovers a silent opening after wake when a repeatable list refresh joins", async () => {
+    const client = createClient(webchat);
+    const ws = await openChat(client, 30, 100);
+    const opening = startChat(client, subscribeMethod);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(JSON.parse(ws.sent.at(-1)!).method).toBe(subscribeMethod);
+    vi.setSystemTime(Date.now() + 20_000);
+    client.checkInboundSilence(true);
+    const list = client.request("sessions.list", { limit: 1 }).catch(asError);
+    await vi.advanceTimersByTimeAsync(500);
+    const dial = wsInstances[1];
+    assert.isDefined(dial);
+    dial.emitConnectChallenge("wake");
+    await vi.advanceTimersByTimeAsync(501);
+    expect(ws.lastClose).toEqual({ code: 4000, reason: "inbound silence probe timeout" });
+    expect(wsInstances).toHaveLength(3);
+    await Promise.all([opening, list]);
+    client.stop();
+  });
+
   const joins = [-2, -1, 4_000, 4_999, 5_001, 17_000, 17_001].flatMap((at) =>
     [0, 8_000].flatMap((ping) => ["chat.send", subscribeMethod].map((m) => [m, ping, at] as const)),
   );
