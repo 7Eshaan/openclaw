@@ -584,6 +584,7 @@ export async function fetchPendingInputPage(
     }
     if (request.kind !== "discovery") {
       view.page = page;
+      view.historyReceipts = receipts;
       view.before = request.before;
     }
     if (view.queuedInputs.length < view.queuedCount && view.queueBefore !== undefined) {

@@ -34,6 +34,7 @@ export type ChatPendingInputView = {
   sessionId: string | null;
   agentId: string | undefined;
   page: ChatPendingInputsPage;
+  historyReceipts?: ChatInputReceipts;
   revision: number;
   ownOnly?: true;
   ownCancellationRuns?: Map<string, { id: string; confirmed?: true }>;

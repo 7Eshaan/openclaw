@@ -1,4 +1,7 @@
-import { asFiniteNumber } from "@openclaw/normalization-core/number-coercion";
+import {
+  asFiniteNumber,
+  asPositiveSafeInteger,
+} from "@openclaw/normalization-core/number-coercion";
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { stableStringify } from "@openclaw/normalization-core/stable-stringify";
 import { readNonBlankString as normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
@@ -82,6 +85,9 @@ export function sameQueuedDeliveryVersion(left: ChatQueueItem, right: ChatQueueI
     left.sendRunId === right.sendRunId &&
     left.retryAbortedAttempt === right.retryAbortedAttempt &&
     left.supersededFailureRunId === right.supersededFailureRunId &&
+    left.interruptPrompt?.leaf === right.interruptPrompt?.leaf &&
+    left.interruptPrompt?.runId === right.interruptPrompt?.runId &&
+    left.interruptPrompt?.messageSeq === right.interruptPrompt?.messageSeq &&
     left.offlineTarget === right.offlineTarget &&
     (!left.offlineTarget ||
       (left.sessionId === right.sessionId &&
@@ -338,6 +344,17 @@ export function normalizeStoredQueueItem(
   }
   if (entry.waitingForInjection === true) {
     item.waitingForInjection = true;
+  }
+  if (entry.interruptPrompt !== undefined) {
+    const prompt = isRecord(entry.interruptPrompt) ? entry.interruptPrompt : {};
+    const runId = normalizeOptionalString(prompt.runId);
+    const messageSeq = asPositiveSafeInteger(prompt.messageSeq);
+    const leaf = prompt.leaf === null ? null : normalizeOptionalString(prompt.leaf);
+    if (runId && leaf !== undefined && (messageSeq || prompt.messageSeq === undefined)) {
+      item.interruptPrompt = { runId, messageSeq, leaf };
+    } else {
+      item.sendState = "held";
+    }
   }
   const displayTarget = normalizeOptionalString(entry.displayTargetRunId);
   if (entry.displayTargetRunId === null || displayTarget) {

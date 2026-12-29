@@ -10,13 +10,15 @@ import { switchChatHistoryBranch } from "./chat-history-actions.ts";
 import { getChatHistoryLoadState } from "./chat-history-state.ts";
 import { loadChatHistory } from "./chat-history.ts";
 import { requestCalls } from "./chat-host.test-support.ts";
+import { chatOutboxOwner } from "./chat-outbox-owner.ts";
 import {
+  input,
   makeChatPageHost,
   page,
   sessionId,
   sessionKey,
 } from "./chat-pending-inputs.test-support.ts";
-import { applyChatPendingInputs } from "./chat-pending-inputs.ts";
+import { applyChatPendingInputs, loadChatPendingInputs } from "./chat-pending-inputs.ts";
 import { holdProviderReviewQueuedInputs } from "./chat-provider-review.ts";
 import { updateQueuedMessage } from "./chat-queue.ts";
 import { flushChatQueueForEvent, retryQueuedChatMessage } from "./chat-send-actions.ts";
@@ -36,7 +38,7 @@ const user = {
 };
 useChatSendBrowserFixture();
 
-async function live(selectedKey = sessionKey, branch?: { activeLeafEntryId: string }) {
+async function live(selectedKey = sessionKey, branch?: { activeLeafEntryId: string | null }) {
   const active = {
     sessionKey: selectedKey,
     sessionId,
@@ -59,7 +61,7 @@ async function live(selectedKey = sessionKey, branch?: { activeLeafEntryId: stri
     requestHandlers: {
       "chat.history": {
         sessionId,
-        messages: [seed],
+        messages: branch?.activeLeafEntryId === null ? [] : [seed],
         sessionInfo,
         deltaCursor: "from-start",
         pendingInputs,
@@ -102,9 +104,15 @@ async function live(selectedKey = sessionKey, branch?: { activeLeafEntryId: stri
   return { host, deliver, change, settle, reads, savedHistory };
 }
 
-async function acknowledged(ack: Record<string, unknown> = {}) {
-  const chat = await live(sessionKey, { activeLeafEntryId: "prior" });
+async function acknowledged(ack: Record<string, unknown> = {}, subscribedLeaf?: string | null) {
+  const chat = await live(sessionKey, {
+    activeLeafEntryId: subscribedLeaf === undefined ? "prior" : subscribedLeaf,
+  });
   const { host } = chat;
+  if (subscribedLeaf !== undefined) {
+    host.chatSessionMessageSubscription = { key: sessionKey };
+    host.chatSessionMessageSubscriptionRequestedKey = sessionKey;
+  }
   vi.stubGlobal("crypto", { randomUUID: vi.fn(() => "next").mockReturnValueOnce(runId) });
   host.request.mockResolvedValueOnce({ runId, status: "started", messageSeq: 2, ...ack });
   await handleSendChat(Object.assign(host, { chatRunId: null, chatStream: null }), user.content);
@@ -141,6 +149,7 @@ const unproven = [seed, user, { ...seed, __openclaw: descendant }];
 const child = [seed, user, { ...seed, __openclaw: { ...descendant, runId } }];
 const resultRow = { role: "toolResult", toolName: "read", toolCallId: "call", content: "Done" };
 const tool = [seed, user, { ...resultRow, __openclaw: { ...descendant, runId } }];
+const silent = { idle: runId, receipt: { silentReplyRunId: runId }, reads: 1, send: "quiet" };
 const concurrent = { concurrent: true, before: settleOther, reads: 2, send: "input" };
 const replace = ({ host }: Chat) => Object.assign(host, { chatRunId: "replacement" });
 const remote = ({ change }: Chat) => change("branch-switch");
@@ -153,6 +162,9 @@ it.each([
   { name: "unproven descendant", reads: 1, rows: unproven },
   { name: "same-run descendant", reads: 1, rows: child, send: "descendant" },
   { name: "completed run", idle: runId, reads: 1, rows: child, send: "descendant" },
+  { name: "silent completion", ...silent },
+  { name: "silent completion after tool", ...silent, rows: tool },
+  { name: "no silent receipt", idle: runId, reads: 1 },
   { name: "different completed run", idle: "other", reads: 1, rows: child },
   { name: "same-run tool result", reads: 1, rows: tool, send: "descendant" },
   { name: "branch switch", reads: 2, target: "selected" },
@@ -171,7 +183,8 @@ it.each([
   { name: "failed refresh", reads: 1 },
   { name: "prior failed refresh", reads: 2, send: "input" },
   { name: "unrelated invalidation", reads: 2, send: "input", before: settleOther },
-  { name: "connection changed", reads: 1, before: reconnect },
+  { name: "connection changed", reads: 1, before: reconnect, send: "input" },
+  { name: "replacement after reconnect", reads: 1, before: reconnect, ids: ["other"] },
   { name: "concurrent settlement: complete run IDs", ...concurrent },
   { name: "concurrent settlement: missing run IDs", ...concurrent, ids: undefined },
   { name: "settings: unchanged", settings: [], reads: 1, send: "input" },
@@ -179,8 +192,8 @@ it.each([
   { name: "settings: branch switch", settings: ["branch-switch"], reads: 2 },
 ])("checks an interrupt before its saved echo: $name", async (scenario) => {
   const chat = await acknowledged();
-  const { host, change, settle, reads, savedHistory } = chat;
-  const { name, target, settings, from, send, idle, rows = savedHistory.messages } = scenario;
+  const { host, change, settle, reads, savedHistory: base } = chat;
+  const { name, target, settings, from, send, idle, rows = base.messages, receipt } = scenario;
   const unavailable = new Error("History unavailable");
   const history = Promise.withResolvers<unknown>();
   const branch = Promise.withResolvers<object>();
@@ -227,24 +240,20 @@ it.each([
     expect(reads()).toHaveLength(2);
   }
   const activeRunIds = "ids" in scenario ? scenario.ids : [runId];
-  const activeLeafEntryId = rows.at(-1)?.["__openclaw"].id;
+  const activeLeafEntryId = receipt ? "quiet" : rows.at(-1)?.["__openclaw"].id;
   const done = idle && { hasActiveRun: false, activeRunIds: [], status: "done", lastRunId: idle };
-  const sessionInfo = { ...savedHistory.sessionInfo, activeRunIds, activeLeafEntryId, ...done };
-  const result = { ...savedHistory, sessionInfo, messages: rows };
+  const sessionInfo = { ...base.sessionInfo, activeRunIds, activeLeafEntryId, ...done, ...receipt };
+  const result = { ...base, sessionInfo, messages: rows };
+  history.resolve(name === "failed refresh" ? Promise.reject(unavailable) : result);
   if (settings) {
     const patch = Promise.withResolvers<Awaited<ReturnType<typeof host.sessions.patch>>>();
     vi.spyOn(host.sessions, "patch").mockReturnValue(patch.promise);
     const updating = patchChatSessionSettings(host, sessionKey, { model: "openai/example" });
-    history.resolve(result);
     await vi.dynamicImportSettled();
     expect(host.chatQueue[0]?.sendState).toBe("waiting-model");
     settings.forEach((event) => change(event));
     patch.resolve({ ok: true, path: "", key: sessionKey, entry: { sessionId } });
     await updating;
-  } else if (name === "failed refresh") {
-    history.reject(unavailable);
-  } else {
-    history.resolve(result);
   }
   if (target === "selected") {
     await vi.dynamicImportSettled();
@@ -262,11 +271,121 @@ it.each([
     await flushChatQueueForEvent(host);
   }
   expect(reads()).toHaveLength(scenario.reads);
+  if (scenario.before === reconnect) {
+    const [row] = listStoredChatOutboxes(host).flatMap((outbox) => outbox.queue);
+    expect([sends().length, row?.sendError]).toEqual([1, undefined]);
+    expect(row).toMatchObject({ sendState: "waiting-idle", sendAttempts: 0, sendRunId: "next" });
+    host.chatRunId = null;
+    await loadChatHistory(host, { fresh: true, deferBranches: true });
+    await flushChatQueueForEvent(host);
+    expect(reads()).toHaveLength(2);
+  }
   const followUp = { expectedLeafEntryId: send, ...(idle ? {} : { queueMode: "interrupt" }) };
   expect(sends()).toMatchObject([{ message: user.content }, ...(send ? [followUp] : [])]);
   if (idle && send) {
     expect(sends()[1]).not.toHaveProperty("queueMode");
   }
+});
+
+it.each([
+  { name: "still pending", leaf: "prior", send: true },
+  { name: "empty chat", leaf: null, send: true },
+  { name: "another input", leaf: "prior", other: true },
+  { name: "cancelled", leaf: "prior", cancelled: true },
+  { name: "cancelled after listing", leaf: "prior", stopped: runId },
+  { name: "another cancellation", leaf: "prior", stopped: "other", send: true },
+  { name: "already consumed", leaf: "prior", consumed: true },
+  { name: "pending on reconnect", leaf: null, restore: true, send: true },
+  { name: "cancelled on reconnect", leaf: null, restore: true, stopped: runId },
+  { name: "refreshed pending page", leaf: null, refresh: true, send: true },
+  { name: "cancelled on refresh", leaf: null, refresh: true, stopped: runId },
+  { name: "consumed on refresh", leaf: null, refresh: true, consumed: true },
+  { name: "moved", leaf: "prior", moved: true },
+  { name: "replaced", leaf: "prior", replaced: true },
+])("checks pending history before interrupting a staged send: $name", async (scenario) => {
+  const { leaf, other, cancelled, moved, replaced, send, stopped, consumed, restore, refresh } =
+    scenario;
+  const { host, change, reads, savedHistory } = await acknowledged({ messageSeq: undefined }, leaf);
+  change("send");
+  expect(reads()).toHaveLength(0);
+  const staged = {
+    ...input,
+    message: { ...input.message, content: user.content },
+    state: cancelled ? "cancelled" : "queued",
+    runId: other ? "other" : runId,
+  };
+  const receipt = consumed
+    ? { runId, state: "consumed", consumedByEventId: "input" }
+    : { runId, state: "pending", ...(cancelled || stopped === runId ? { cancelled: true } : {}) };
+  const snapshot = {
+    kind: "delta",
+    messages: [],
+    deltaCursor: "from-start",
+    sessionInfo: {
+      ...savedHistory.sessionInfo,
+      activeRunIds: [replaced ? "next" : runId],
+      activeLeafEntryId: moved ? "moved" : leaf,
+    },
+    pendingInputs: { items: [staged], total: 1, queuedCount: 0 },
+    inputReceipts: other
+      ? []
+      : [
+          receipt,
+          ...(stopped && stopped !== runId
+            ? [{ runId: stopped, state: "pending", cancelled: true }]
+            : []),
+        ],
+  };
+  const first = Promise.withResolvers<unknown>();
+  host.request
+    .mockResolvedValueOnce(first.promise)
+    .mockResolvedValue({ runId: "next", status: "started" });
+  const sending = handleSendChat(host, "Change trains", { followUpMode: "interrupt" });
+  await vi.dynamicImportSettled();
+  if (restore || refresh) {
+    host.connectionEpoch++;
+  }
+  first.resolve(snapshot);
+  await sending;
+  expect(reads()).toMatchObject([
+    [
+      "chat.history",
+      { cursor: "from-start", inputRunIds: expect.arrayContaining([runId]) },
+      expect.anything(),
+    ],
+  ]);
+  if (restore || refresh) {
+    const [row] = listStoredChatOutboxes(host).flatMap((outbox) => outbox.queue);
+    expect(row).toMatchObject({ sendAttempts: 0, interruptPrompt: { runId, leaf } });
+    expect(requestCalls(host.request, "chat.send")).toHaveLength(1);
+    const restored = makeChatPageHost({
+      sessionKey,
+      currentSessionId: sessionId,
+      client: host.client,
+      sessions: host.sessions,
+      requestHandlers: {},
+    });
+    expect(restored.chatQueue).toHaveLength(0);
+    const { kind: _kind, ...latest } = snapshot;
+    const full = { ...latest, sessionId };
+    host.request.mockResolvedValueOnce(
+      refresh ? { ...full, inputReceipts: [{ runId, state: "pending" }] } : full,
+    );
+    await loadChatHistory(restored, { fresh: true, deferBranches: true });
+    const requested = { inputRunIds: expect.arrayContaining([runId]) };
+    expect(reads()[1]?.[1]).toMatchObject(requested);
+    if (refresh) {
+      chatOutboxOwner(restored).syncHost(restored, { notify: false });
+      host.request.mockResolvedValueOnce(full);
+      await loadChatPendingInputs(restored);
+      expect(reads()[2]?.[1]).toMatchObject({ ...requested, limit: 20 });
+    }
+    await flushChatQueueForEvent(restored);
+    expect(reads()).toHaveLength(refresh ? 3 : 2);
+  }
+  const followUp = { message: "Change trains", expectedLeafEntryId: leaf, queueMode: "interrupt" };
+  const sends = requestCalls(host.request, "chat.send").map(([, params]) => params);
+  expect(sends).toMatchObject([{ message: user.content }, ...(send ? [followUp] : [])]);
 });
 
 const phases = [

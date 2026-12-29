@@ -10,7 +10,7 @@ import { GATEWAY_STARTUP_ADMISSION_WAIT_MS } from "../../../../packages/gateway-
 import { GatewayRequestError } from "../../api/gateway-connect-errors.ts";
 import { pendingReconnectDispatch } from "../../app/connection-bootstrap.ts";
 import { t } from "../../i18n/index.ts";
-import type { ChatAttachment, HumanMention } from "../../lib/chat/chat-types.ts";
+import type { ChatAttachment, ChatQueueItem, HumanMention } from "../../lib/chat/chat-types.ts";
 import { INTERRUPTED_SETTINGS_WAIT_ERROR } from "../../lib/chat/outbox-store-codec.ts";
 import { visibleSessionMatches } from "../../lib/sessions/navigation.ts";
 import {
@@ -22,18 +22,34 @@ import { assertUploadsEnabled } from "../../lib/uploads.ts";
 import { buildChatApiAttachments } from "./attachment-api.ts";
 import {
   getChatHistoryLoadState,
-  isFirstDirectSend,
   isInitialChatHistoryUnavailable,
   reviewedChatRetryMatches,
 } from "./chat-history-state.ts";
 import { projectedPrompts, submittedChatLeaves } from "./chat-history-stream.ts";
 import { chatOutboxOwner } from "./chat-outbox-owner.ts";
 import { chatProviderReviewRow, storedChatProviderReviewRow } from "./chat-provider-review.ts";
-import { normalizeChatSendAck, type ChatSendAck } from "./chat-send-ack.ts";
+import {
+  isTerminalFailureChatSendAck,
+  normalizeChatSendAck,
+  type ChatSendAck,
+} from "./chat-send-ack.ts";
 import type { ChatHost } from "./chat-send-contract.ts";
 import { reconcileChatAccessProgram } from "./chat-session.ts";
 import { observeChatPickerPatches } from "./chat-settings-patches.ts";
 import type { ChatState } from "./chat-state-contract.ts";
+
+export function isDirectChatSend(item: ChatQueueItem) {
+  return (
+    item.sendState === "sending" &&
+    item.sendAttempts === 1 &&
+    !item.queueMode &&
+    !item.displayTargetRunId &&
+    !item.waitingForInjection &&
+    !item.offlineTarget &&
+    !item.intent &&
+    !item.localCommandName
+  );
+}
 
 export function prepareChatSendSettings(
   state: ChatHost,
@@ -120,7 +136,7 @@ export async function requestChatSend(
   let sent = head && head.sendRunId === params.runId && head.sessionId === sessionId && head;
   let expectedLeafEntryId = params.expectedLeafEntryId;
   let payload: unknown;
-  let ack: ChatSendAck | undefined;
+  let ack: ChatSendAck | null = null;
   const client = state.client!;
   try {
     if (!params.settingsPrepared && row) {
@@ -182,10 +198,10 @@ export async function requestChatSend(
           ? () => notify(client, params.runId)
           : undefined;
     if (sent) {
-      submittedChatLeaves.set(sent, (leaf) => Boolean(leaf) && leaf === expectedLeafEntryId);
+      submittedChatLeaves.set(sent, (leaf) => leaf !== undefined && leaf === expectedLeafEntryId);
     }
-    const history =
-      sent && isFirstDirectSend(sent) && !state.chatRunId && getChatHistoryLoadState(state);
+    const load =
+      sent && !state.chatRunId && isDirectChatSend(sent) && getChatHistoryLoadState(state);
     payload = await client.request(
       "chat.send",
       {
@@ -230,17 +246,20 @@ export async function requestChatSend(
     const raw = asOptionalRecord(payload);
     const leaf = expectedLeafEntryId;
     const { runId, messageSeq } = ack;
-    const selected = history && history.phase === "committed" && history.sessionId === sessionId;
-    const current = selected && leaf && leaf === history.sessionInfo?.activeLeafEntryId;
-    if (current && raw?.status === "started" && raw.runId === params.runId && messageSeq) {
-      history.acknowledgedPrompt = { runId, messageSeq, leaf };
+    const selected = load && load.phase === "committed" && load.sessionId === sessionId;
+    const current = selected && leaf !== undefined && leaf === load.sessionInfo?.activeLeafEntryId;
+    const staged =
+      raw?.messageSeq === undefined && state.chatSessionMessageSubscription?.key === sessionKey;
+    const started = raw?.status === "started" && raw.runId === params.runId;
+    if (current && started && (messageSeq || staged)) {
+      load.acknowledgedPrompt = { runId, messageSeq, leaf };
     }
   } catch (err) {
     sent = err instanceof GatewayProtocolRequestTimeoutError && err.requestSent && sent;
     throw err;
   } finally {
     const hit = sent && projectedPrompts.get(sent);
-    if (hit && ack?.status !== "error" && ack?.status !== "timeout") {
+    if (hit && !isTerminalFailureChatSendAck(ack)) {
       owner.savedInputs.set(hit.item.id, hit);
     }
     expectedLeafEntryId = undefined;

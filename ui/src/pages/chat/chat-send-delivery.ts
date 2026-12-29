@@ -31,6 +31,7 @@ import { chatOutboxOwner } from "./chat-outbox-owner.ts";
 import { readQueuedMessageById } from "./chat-queue.ts";
 import type { ChatHost } from "./chat-send-contract.ts";
 import {
+  captureInterruptTarget,
   deliveryStateWriter,
   finishChatDeliveryAdmission,
   queuedChatRejectionState,
@@ -50,10 +51,11 @@ import { scheduleChatScroll } from "./scroll.ts";
 export async function sendQueuedChatMessage(
   host: ChatHost,
   id: string,
-  options?: QueuedChatSendOptions,
+  initial?: QueuedChatSendOptions,
   queuedSessionKey = host.sessionKey,
   allowNativeRecovery = true,
 ): Promise<QueuedChatSendResult> {
+  let options = initial;
   const storageMode = options?.storageMode ?? "durable";
   const connectionIsCurrent = captureChatConnectionOwner(host, false);
   let queued = readQueuedMessageById(host, id);
@@ -72,6 +74,13 @@ export async function sendQueuedChatMessage(
     visibleDeliverySessionMatches(host, target, route, options?.routingSessionKey);
   if (reviewed && !onRetryRoute()) {
     return "pending";
+  }
+  if (queued.interruptPrompt && !queued.sendAttempts && !options?.refreshTarget && !reviewed) {
+    const refreshTarget = captureInterruptTarget(host, queued);
+    if (!onRetryRoute() || !refreshTarget) {
+      return "pending";
+    }
+    options = { ...options, refreshTarget, queueModePendingHistory: true };
   }
   // The dispatch guard is boolean; carry its failed write back through the async delivery result.
   let preparationFailure: "storage-failed" | "pending" | undefined;

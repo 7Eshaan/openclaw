@@ -81,7 +81,7 @@ type ChatHistoryLoadState =
       sessionInfo: ChatHistoryResult["sessionInfo"];
       deltaCursor?: string;
       sessionId?: string | null;
-      acknowledgedPrompt?: { runId: string; messageSeq: number; leaf: string };
+      acknowledgedPrompt?: ChatQueueItem["interruptPrompt"];
     }
   | ({
       phase: "failed";
@@ -96,7 +96,7 @@ export type ChatRefreshSendTarget = {
   history: CommittedChatHistory;
   leaf: string | null | undefined;
   refreshing: boolean;
-  interrupt?: () => string | undefined;
+  interrupt?: () => string | null | undefined;
 };
 
 type ChatHistoryPaneRequests = {
@@ -373,12 +373,6 @@ export function canRecallChatInput(state: ChatState, phase: "start" | "continue"
 export function getAcceptedChatHistorySessionId(state: ChatState) {
   const sessionId = state.connected ? getAcceptedPaneHistory(state)?.sessionId : undefined;
   return sessionId && sessionId === state.currentSessionId ? sessionId : undefined;
-}
-
-export function isFirstDirectSend(item: ChatQueueItem) {
-  const queued = item.queueMode || item.displayTargetRunId || item.waitingForInjection;
-  const special = item.offlineTarget || item.intent || item.localCommandName;
-  return item.sendState === "sending" && item.sendAttempts === 1 && !queued && !special;
 }
 
 export function matchesChatSendTarget(state: ChatState, target: CommittedChatHistory) {

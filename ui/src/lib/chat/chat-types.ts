@@ -220,6 +220,7 @@ export type ChatQueueItem = {
   retryAbortedAttempt?: string;
   retryLifecycleRevision?: string | null;
   supersededFailureRunId?: string;
+  interruptPrompt?: { runId: string; messageSeq?: number; leaf: string | null };
   queueMode?: QueueMode;
   intent?: ChatSendIntent;
   sessionId?: string;
@@ -285,6 +286,7 @@ export type ChatItem =
       collapsedBody?: true;
       showTimestamp?: true;
       handoffBoundary?: true;
+      continuationSource?: "exec" | "restart" | "subagent";
       activityBoundary?: true;
       skillChanges?: SkillWorkshopChangeNotice;
       pluginNotice?: {

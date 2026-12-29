@@ -5,6 +5,7 @@ import { startConnect, useSocketHarness } from "../../api/gateway-handshake.test
 import * as setup from "../../lib/sessions/session-capability.test-support.ts";
 import { parseControlUiMockRequestFrame } from "../../test-helpers/control-ui-mock-wire.ts";
 import * as frames from "../../test-helpers/gateway-frames.test-support.ts";
+import { syncSelectedSessionMessageSubscription } from "./chat-history-subscription.ts";
 import { loadChatHistory } from "./chat-history.ts";
 import { makeChatPageHost, sessionId, sessionKey } from "./chat-pending-inputs.test-support.ts";
 import { checkQuietRunHistory } from "./chat-quiet-run.runtime.ts";
@@ -17,12 +18,12 @@ const createClient = useSocketHarness();
 const target = { sessionKey, currentSessionId: sessionId, requestHandlers: {} };
 const row = { key: sessionKey, sessionId, kind: "direct", hasActiveRun: false };
 const earlier = { role: "assistant", content: "Earlier", __openclaw: { id: "prior", seq: 1 } };
-const scenarios = ["prompt first", "start first", "stalled status", "missing final"];
+const orders = ["prompt first", "start first", "stalled status", "missing final"];
+const scenarios = [...orders, "pre-ack", "post-ack"];
+const methods = ["health.ping", "chat.send", "chat.history", "sessions.describe"];
 
 it.each(scenarios)("keeps live Chat connected after a slow acknowledgment: %s", async (order) => {
   vi.stubGlobal("window", document.defaultView);
-  let sequence = 0;
-  vi.stubGlobal("crypto", { randomUUID: () => "request-" + ++sequence });
   vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
   const client = createClient({ url: "ws://example.test", clientName: "openclaw-control-ui" });
   const { ws, connectFrame } = await startConnect(client);
@@ -32,7 +33,7 @@ it.each(scenarios)("keeps live Chat connected after a slow acknowledgment: %s", 
     type: "hello-ok",
     protocol: 4,
     auth: { role: "operator", scopes: ["operator.read", "operator.write"], recoveryScope: "test" },
-    features: { methods: ["health.ping", "chat.send", "chat.history", "sessions.describe"] },
+    features: { methods: [...methods, "sessions.messages.subscribe"] },
     policy: { tickIntervalMs: 30_000 },
   });
   await vi.advanceTimersByTimeAsync(0);
@@ -50,13 +51,14 @@ it.each(scenarios)("keeps live Chat connected after a slow acknowledgment: %s", 
     const { id, method, params } = parseControlUiMockRequestFrame(data) ?? {};
     assert(typeof id === "string" && typeof method === "string");
     timings[method]?.push(performance.now());
-    const result = method === "chat.history" ? history : {};
+    const result = method === "chat.history" ? history : { key: sessionKey };
     if (method === "chat.send" && sends.push(params) === 1) {
       sent.resolve(id);
     } else if (result && method !== "health.ping" && method !== "sessions.describe") {
       queueMicrotask(() => reply(id, result));
     }
   });
+  expect(await syncSelectedSessionMessageSubscription(host)).toBe(true);
   await loadChatHistory(host, { deferBranches: true });
   history = undefined;
   reads.length = 0;
@@ -67,27 +69,31 @@ it.each(scenarios)("keeps live Chat connected after a slow acknowledgment: %s", 
   expect(sends[0]).toMatchObject({ expectedLeafEntryId: "branch" });
   const ticks = setInterval(() => emit("tick", {}), 3_500);
   onTestFinished(() => clearInterval(ticks));
-  await vi.advanceTimersByTimeAsync(7_000);
-  reply(requestId, { status: "started", runId, messageSeq: 2 });
+  const live = { sessionKey, sessionId, hasActiveRun: true, activeRunIds: [runId] };
+  const early = order === "pre-ack";
+  const late = order === "post-ack";
+  const staged = early || late;
+  const change = (reason: string) => emit("sessions.changed", { ...live, reason });
+  if (staged) {
+    setTimeout(() => change("send"), early ? 20_925 : 17_675);
+  }
+  await vi.advanceTimersByTimeAsync(early ? 20_940 : late ? 17_592 : 7_000);
+  reply(requestId, { status: "started", runId, ...(staged ? {} : { messageSeq: 2 }) });
   expect(await sending).toBe(true);
   const ack = performance.now();
   const at = (elapsed: number) => vi.advanceTimersByTimeAsync(ack + elapsed - performance.now());
   const sample = checkQuietRunHistory.bind(null, {}, host, sessions, () => true);
   const input = { id: "input", seq: 2, idempotencyKey: runId + ":user" };
   const user = { role: "user", content: "Where?", __openclaw: input };
-  const live = { sessionKey, sessionId, hasActiveRun: true, activeRunIds: [runId] };
   const statusOnly = order === "stalled status";
-  await at(2_300);
-  await sample();
-  if (!statusOnly) {
-    const start = () => emit("sessions.changed", { ...live, reason: "agent.run.started" });
-    const echo = () =>
-      emit("session.message", { ...live, messageId: "input", messageSeq: 2, message: user });
-    const [first, second] = order === "start first" ? [start, echo] : [echo, start];
-    await at(4_800);
-    first();
-    await at(4_810);
-    second();
+  const echo = () =>
+    emit("session.message", { ...live, messageId: "input", messageSeq: 2, message: user });
+  await at(2_300).then(sample);
+  if (!statusOnly && !late) {
+    const start = () => change("agent.run.started");
+    const [first, second] = order === "start first" || early ? [start, echo] : [echo, start];
+    await at(4_800).then(first);
+    await at(4_810).then(second);
   }
   await at(7_300);
   const checking = sample();
@@ -102,29 +108,27 @@ it.each(scenarios)("keeps live Chat connected after a slow acknowledgment: %s", 
   const completed = { sessionId, messages, sessionInfo, deltaCursor: "done" };
   if (order === "missing final") {
     await at(37_299);
-    expect(reads).toHaveLength(0);
-    expect(probes).toEqual([ack + 7_300]);
+    expect({ reads, probes }).toEqual({ reads: [], probes: [ack + 7_300] });
     history = completed;
-    await at(37_300);
-    await checking;
+    await Promise.all([at(37_300), checking]);
     expect(reads).toEqual([ack + 37_300]);
   } else {
-    await at(statusOnly ? 10_000 : 32_700);
+    await at(statusOnly || staged ? 10_000 : 32_700);
     emit("chat", { sessionKey, runId, state: "delta", message: { ...message, content: "Here" } });
     expect(host.chatStream).toBe("Here");
-    await at(44_600);
-    await checking;
+    if (late) {
+      await at(35_900).then(echo);
+    }
+    await Promise.all([at(44_600), checking]);
     expect.soft(reads).toEqual([]);
     expect.soft(probes.map((time) => time - ack)).toEqual(statusOnly ? [7_300, 8_300] : [7_300]);
     emit("session.message", { ...live, runId, message: answer, messageId: "reply", messageSeq: 3 });
     history = completed;
     emit("chat", { sessionKey, runId, state: "final", message });
     await at(68_299);
-    expect(ws.lastClose).toBeNull();
-    expect(reads).toHaveLength(1);
+    expect([ws.lastClose, reads.length]).toEqual([null, 1]);
   }
-  expect(host.chatRunId).toBeNull();
-  expect(host.chatMessages).toEqual(messages);
+  expect([host.chatRunId, host.chatMessages]).toEqual([null, messages]);
   if (statusOnly) {
     await at(68_300);
     expect(ws.lastClose).toEqual({ code: 4000, reason: "gateway first reply timeout" });

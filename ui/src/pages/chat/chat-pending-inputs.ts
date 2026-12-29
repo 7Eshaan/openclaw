@@ -24,7 +24,7 @@ import type {
   PendingInputHistory,
   PendingInputRequest,
 } from "./chat-pending-inputs.types.ts";
-import { removeQueuedMessage } from "./chat-queue.ts";
+import { readChatQueueForScope, removeQueuedMessage } from "./chat-queue.ts";
 import { retainReconnectReply, settleStoppedReconnectReply } from "./chat-reconnect-reply.ts";
 import { chatRunPresentation } from "./chat-run-presentation.ts";
 import type { ChatState } from "./chat-state-contract.ts";
@@ -195,9 +195,19 @@ function collectChatInputRunIds(state: ChatState): string[] {
       add(entry.pendingRunId);
     }
   }
-  for (const item of state.chatQueue) {
-    if ((item.sendAttempts ?? 0) > 0) {
+  const restore = !view && !state.chatQueue.length;
+  const queue = restore ? readChatQueueForScope(state, state.sessionKey) : state.chatQueue;
+  for (const item of queue) {
+    const prompt = item.interruptPrompt;
+    if (!restore && (item.sendAttempts ?? 0) > 0) {
       add(item.sendRunId);
+    } else if (
+      prompt &&
+      !prompt.messageSeq &&
+      !item.sendAttempts &&
+      (!state.currentSessionId || item.sessionId === state.currentSessionId)
+    ) {
+      add(prompt.runId);
     }
   }
   const retained = view?.receiptRunIds.filter((id) => current.delete(id));
@@ -385,6 +395,7 @@ export function applyChatPendingInputs(
       });
     }
   }
+  view.historyReceipts = receipts;
   publishPendingInputs(state, view, options.queriedRunIds);
 }
 

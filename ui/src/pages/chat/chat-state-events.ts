@@ -18,7 +18,6 @@ import {
   getAcceptedChatHistorySession,
   getChatHistoryLoadState,
   invalidateChatInputHistory,
-  isFirstDirectSend,
 } from "./chat-history-state.ts";
 import { projectedPrompts, receivedTails, submittedChatLeaves } from "./chat-history-stream.ts";
 import { loadChatHistory } from "./chat-history.ts";
@@ -33,6 +32,7 @@ import { clearPendingQueueItemsForRun } from "./chat-queue.ts";
 import { clearRetainedReconnectReply } from "./chat-reconnect-reply.ts";
 import { chatRunPresentation } from "./chat-run-presentation.ts";
 import { flushChatQueueForEvent, resumeStoredChatOutboxes } from "./chat-send-actions.ts";
+import { isDirectChatSend } from "./chat-send-request.ts";
 import { setSelectedChatSessionArchived } from "./chat-session-archive.ts";
 import { refreshCurrentChatSessionList } from "./chat-session.ts";
 import type { ChatPageHost } from "./chat-state-host.ts";
@@ -158,7 +158,7 @@ function reconcileProjectedInput(
     event.activeRunIds[0] !== runId ||
     (event.runId && event.runId !== runId) ||
     (event.clientRunId && event.clientRunId !== runId) ||
-    (item && (state.chatRunId || !isFirstDirectSend(item) || item.sessionId !== event.sessionId))
+    (item && (state.chatRunId || item.sessionId !== event.sessionId || !isDirectChatSend(item)))
   ) {
     return false;
   }
@@ -184,52 +184,58 @@ function reconcileProjectedInput(
   const tail = state.chatMessages.at(-1);
   const input = readSessionMessageIdentity(tail);
   const ack = load.acknowledgedPrompt;
-  const different = incoming && ack?.runId === runId && ack.messageSeq !== incoming.sequence;
+  const leaf = accepted.activeLeafEntryId;
   const local = incoming ? previous : input;
-  const key = runId + ":user";
-  const isOwnInput = (m: typeof local): m is NonNullable<typeof local> =>
-    m?.role === "user" && m.runId === runId && m.idempotencyKey === key && !m.isImported;
-  const sent = !item && ack?.runId === runId && ack.leaf === accepted.activeLeafEntryId;
-  const acknowledged = sent && isOwnInput(local) && !local.id && !local.sequence;
-  const starting = acknowledged && !incoming;
-  const expectedInput = starting ? runId : item?.sendRunId;
-  if (different || readChatInputRunIds(state).some((id) => id !== expectedInput)) {
+  const prompt = (row: typeof input | undefined): row is NonNullable<typeof input> =>
+    row?.role === "user" &&
+    !row.isImported &&
+    row.runId === runId &&
+    row.idempotencyKey === runId + ":user";
+  const own = !item && prompt(local) && !local.id && !local.sequence;
+  const matched = own && ack?.runId === runId && ack.leaf === leaf;
+  const starting = matched && !incoming;
+  const expected = starting ? runId : item?.sendRunId;
+  const sent = matched || (item && submittedChatLeaves.get(item)?.(leaf));
+  const watching = !incoming && sent && state.chatSessionMessageSubscription?.key === event.key;
+  if (
+    (event.reason === "send" && !watching) ||
+    readChatInputRunIds(state).some((id) => id !== expected)
+  ) {
     return false;
   }
-  const submitted =
-    acknowledged || (item && submittedChatLeaves.get(item)?.(accepted.activeLeafEntryId));
-  const saved = submitted ? readSessionMessageIdentity(receivedTails.get(accepted)) : null;
-  const prior = acknowledged ? readSessionMessageIdentity(state.chatMessages.at(-2)) : previous;
-  const same = saved?.id && !saved.isImported && saved.sequence === prior?.sequence;
-  const anchor = same && sameTranscriptIdentity(saved, prior);
-  const next = starting && prior?.sequence === ack.messageSeq - 1 && !prior.isImported;
-  if (next && state.chatDisplayedLeafEntryId === ack.leaf && (prior.id === ack.leaf || anchor)) {
+  const saved = sent ? readSessionMessageIdentity(receivedTails.get(accepted)) : null;
+  const prior = matched ? readSessionMessageIdentity(state.chatMessages.at(-2)) : previous;
+  const seq = starting ? ack.messageSeq : input?.sequence;
+  const next = seq && prior?.sequence === seq - 1 && !prior.isImported;
+  const anchor =
+    next && saved?.id && saved.sequence === prior.sequence && sameTranscriptIdentity(saved, prior);
+  const confirmed = starting && next && (prior.id === leaf || anchor);
+  const pendingEcho = watching && (item || !seq || (seq === 1 && leaf === null && !prior));
+  if ((confirmed || pendingEcho) && state.chatDisplayedLeafEntryId === leaf) {
     state.pendingSessionMessageReloadSessionKey = event.key;
     return true;
   }
   if (
     state.pendingSessionMessageReloadSessionKey !== event.key ||
-    !isOwnInput(input) ||
+    !prompt(input) ||
     !input.id ||
     !input.sequence ||
     persistedSteerTargetRunId(tail) ||
     (incoming &&
       (incoming.id !== input.id ||
+        (ack?.runId === runId && ack.messageSeq && ack.messageSeq !== incoming.sequence) ||
         incoming.sequence !== input.sequence ||
-        incoming.idempotencyKey !== input.idempotencyKey ||
-        incoming.runId !== runId ||
-        incoming.isImported))
+        !prompt(incoming)))
   ) {
     return false;
   }
   if (state.chatDisplayedLeafEntryId === input.id) {
     return true;
   }
-  const adjacent = anchor && saved.sequence === input.sequence - 1;
   return Boolean(
     incoming &&
     accepted.activeLeafEntryId === state.chatDisplayedLeafEntryId &&
-    advanceProjectedInputLeaf(state, input.id, undefined, adjacent ? saved.id : undefined),
+    advanceProjectedInputLeaf(state, input.id, undefined, anchor ? saved.id : undefined),
   );
 }
 
@@ -448,12 +454,13 @@ function handleSessionsChangedEvent(
   const own = idle && event.status === "done" && event.sessionId === state.currentSessionId;
   const same = own && (event.clientRunId ?? event.runId) === id && (event.runId ?? id) === id;
   const settled = same && asNullableRecord(source?.session)?.lastRunId === id;
+  const start = source?.reason === "agent.run.started" || source?.reason === "send";
   if (
     matchesChat &&
     typeof source?.reason === "string" &&
     !(source.reason === "agent.input.settled" && settled) &&
     PENDING_INPUT_REASONS.has(source.reason) &&
-    !(source.reason === "agent.run.started" && event && reconcileProjectedInput(state, event))
+    !(start && event && reconcileProjectedInput(state, event))
   ) {
     refreshChatEventHistory(state, presented, true);
   }
