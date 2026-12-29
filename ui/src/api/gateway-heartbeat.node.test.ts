@@ -298,6 +298,11 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
         for (const [i, at] of [23_000, 25_500, 28_000, 30_500].entries()) {
           await until(at);
           part(i * 8192);
+          if (mode === "ping" && i === 2) {
+            client.checkInboundSilence(true);
+            await until(28_100);
+            ws.emitMessage(gatewaySuccessFrame(probes(ws).at(-1)!.id, {}));
+          }
         }
         expect(await opening).toMatchObject(reply);
       } else if (stall) {

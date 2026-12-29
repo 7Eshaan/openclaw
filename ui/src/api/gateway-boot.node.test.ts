@@ -102,9 +102,9 @@ it("hands off one connection, initial history, and ordered events without loss o
   expect(takeEarlyGatewaySubscription(boot.client, key, { initialHistory })).toBeUndefined();
 });
 
-it.each([false, true])(
-  "retains an abandoned adopted reader after two busy releases (peer: %s)",
-  async (reopen) => {
+it.each(["alone", "peer", "backoff"])(
+  "retains an abandoned adopted reader through busy releases (%s)",
+  async (mode) => {
     const connection = await handshake();
     const { socket } = connection;
     const initial = await acceptHello(connection);
@@ -127,11 +127,22 @@ it.each([false, true])(
     const busy = { code: "UNAVAILABLE", message: "busy", retryable: true, retryAfterMs: 20 };
     expect(releases()).toMatchObject([{ params }]);
     socket.emitMessage(gatewayErrorFrame(releases()[0].id, busy));
+    if (mode === "backoff") {
+      await vi.advanceTimersByTimeAsync(10);
+      sessions.dispose();
+      await vi.advanceTimersByTimeAsync(10);
+      await failed;
+      expect(releases()).toMatchObject([{ params }, { params }]);
+      socket.emitMessage(gatewaySuccessFrame(releases()[1].id, {}));
+      await vi.advanceTimersByTimeAsync(20);
+      expect(releases()).toHaveLength(2);
+      return;
+    }
     await vi.advanceTimersByTimeAsync(20);
     expect(releases()).toMatchObject([{ params }, { params }]);
     socket.emitMessage(gatewayErrorFrame(releases()[1].id, busy));
     await failed;
-    const peer = reopen ? createTestSessionCapability(gateway) : undefined;
+    const peer = mode === "peer" ? createTestSessionCapability(gateway) : undefined;
     await peer?.subscribeMessages(key);
     sessions.dispose();
     if (peer) {

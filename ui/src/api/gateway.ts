@@ -1179,7 +1179,7 @@ export class GatewayBrowserClient {
             const at = (this.#silentSendAt.chatSent ??= held || { ...(granted || now) });
             Object.assign(now, { chat: granted ? at : undefined, kind, window: arm });
             arm?.("start");
-          } else if (probe?.recovery) {
+          } else if (probe?.recovery && !this.#chatGrant("live")) {
             probe.expiresAfterMs = Math.max(probe.expiresAfterMs, probe.recovery);
           }
           this.#awaitingReply.set(requestId, now);
@@ -1198,6 +1198,9 @@ export class GatewayBrowserClient {
       const fail = () => stop.abort(new RpcTimeout({ method, timeoutMs, requestSent: true }));
       const hold = () => this.#slow || this.#inboundSilenceProbe || this.#lastInboundActivityAt.lag;
       arm = (phase, gapMs = 0) => {
+        if (phase === "first" && progress && !this.#slow && elapsedMs(this.#lastPart) < 5_000) {
+          return;
+        }
         clearTimeout(timer);
         stop.signal.throwIfAborted();
         if (phase && this.#connectionHello) {

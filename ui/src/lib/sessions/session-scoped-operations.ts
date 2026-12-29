@@ -242,10 +242,8 @@ export function createSessionScopedOperations(host: SessionScopedOperationsHost)
           if (!busy || !error.retryable) {
             throw error;
           }
+          const forget = retainFailedCleanup(run);
           if (!retry && available(host.gateway.snapshot)) {
-            if (isCurrent()) {
-              retainFailedCleanup(run);
-            }
             throw error;
           }
           await sleepWithAbort(error.retryAfterMs ?? 300);
@@ -255,6 +253,7 @@ export function createSessionScopedOperations(host: SessionScopedOperationsHost)
             const off = host.gateway.subscribe((s) => (available(s) || !isCurrent()) && resolve());
             await promise.finally(off).finally(cancel);
           }
+          forget();
           return isCurrent() ? drop(run, false) : Promise.reject(error);
         });
       const early = takeEarlyGatewaySubscription(client, normalizedKey, options, isCurrent, drop);
