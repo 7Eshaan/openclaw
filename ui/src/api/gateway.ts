@@ -783,8 +783,8 @@ export class GatewayBrowserClient {
     const gapMs = elapsedMs(this.#lastInboundActivityAt, now);
     const idleMs = this.#replyParts ? Math.min(gapMs, elapsedMs((this.#shownAt ??= now), now)) : 0;
     const age = probe ? elapsedMs(probe.started, now) : 0;
-    const delay = Math.max(1_000, Math.min(18_000, 31_000 - this.#lastProbeRoundTripMs));
-    const limit = probe?.idle && delay === 18_000 ? 33_000 : 34_000;
+    const delay = Math.max(1_000, Math.min(18_000, 32_000 - this.#lastProbeRoundTripMs));
+    const limit = probe?.idle && this.#lastProbeRoundTripMs < 14_000 ? 33_000 : 34_000;
     if (probe && (age >= probe.expiresAfterMs || (idleMs >= limit && !this.#awaitingReply.size))) {
       const active = [...this.#awaitingReply.values()].filter((r) => r.chat);
       const send = active.some((r) => r.kind === "send");
@@ -856,8 +856,8 @@ export class GatewayBrowserClient {
         } else if (epoch) {
           probe.expiresAfterMs = rpc ? Math.max(1, left) : capMs;
         } else {
-          const normal = Math.min(probe.expiresAfterMs, 35_000 - WAKE_REPLY_GRACE_MS - gapMs);
-          probe.expiresAfterMs = Math.max(normal, left + INBOUND_SILENCE_CHECK_INTERVAL_MS);
+          const cap = !probe.span && rpc?.kind === "send" ? 34_000 - gapMs : probe.expiresAfterMs;
+          probe.expiresAfterMs = Math.max(Math.min(cap, 34_500 - gapMs), left + 1_000);
         }
       }
       const slowIdle = idle && !rpc && this.#slowChat;
@@ -1121,8 +1121,7 @@ export class GatewayBrowserClient {
     const body = isRecord(params) ? params : undefined;
     const query = method === "sessions.messages.subscribe" && body?.initialHistory;
     const mode = !options?.background && !options?.signal && options?.initialHistoryResponseWindow;
-    let window: Deadline | undefined;
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    let window: Deadline | undefined, timer: ReturnType<typeof setTimeout> | undefined;
     const requestOptions: GatewayProtocolRequestOptions = {
       ...options,
       timeoutMs: presenceReport

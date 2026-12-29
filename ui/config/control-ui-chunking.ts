@@ -195,7 +195,6 @@ export function controlUiStableChunkName(id: string): string | undefined {
     case "ui/src/components/solid/sanitized-html.tsx":
     case "ui/src/components/solid/checkbox.tsx":
     case "ui/src/lib/session-progress-cards.ts":
-    case "ui/src/pages/templates/creator-publication.ts":
     case "src/shared/plugin-inline-view.ts":
     case "ui/src/components/terminal/terminal-controller-lifecycle.ts":
     case "ui/src/components/terminal/terminal-pending-actions.ts":
